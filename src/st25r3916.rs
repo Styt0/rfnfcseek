@@ -70,6 +70,7 @@ pub enum NfcOpRequest {
     EraseType2,
     CopyDump {
         source_uid: String,
+        #[allow(dead_code)]
         source_type: String,
         dump_bytes: Vec<u8>,
     },
@@ -85,6 +86,7 @@ pub enum NfcOpRequest {
 #[derive(Debug, Clone)]
 pub struct EmulateProfile {
     pub uid_hex: String,
+    #[allow(dead_code)]
     pub tag_type: String,
     pub atqa: String,
     pub sak: String,

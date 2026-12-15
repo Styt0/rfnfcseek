@@ -151,6 +151,8 @@ impl SavedNfcTag {
 pub struct CapStore {
     zones_dir: PathBuf,
     nfc_path: PathBuf,
+    events_path: PathBuf,
+    last_event_ts: BTreeMap<(String, u32), u64>,
     pub active_zone: SubZone,
     pub zones: Vec<ZoneSummary>,
     pub nfc_tags: Vec<SavedNfcTag>,
@@ -160,6 +162,7 @@ impl CapStore {
     pub fn open(data_dir: &Path, zone_id: &str) -> Self {
         let zones_dir = data_dir.join("zones");
         let nfc_path = data_dir.join("nfc_tags.tsv");
+        let events_path = data_dir.join("burst_events.tsv");
         let _ = fs::create_dir_all(&zones_dir);
 
         // One-time migration from legacy `capseek` data folder if present and current is empty.
@@ -175,9 +178,56 @@ impl CapStore {
         Self {
             zones_dir,
             nfc_path,
+            events_path,
+            last_event_ts: BTreeMap::new(),
             active_zone,
             zones,
             nfc_tags,
+        }
+    }
+
+    /// Append a per-burst time-series observation for PC Proximity Radar & Stationary/Passing analysis.
+    pub fn log_burst_event(&mut self, band_id: &str, burst: &BurstCapture) {
+        let now = unix_now();
+        let qfreq = ((burst.freq_hz + 12_500) / 25_000) * 25_000;
+        let key = (band_id.to_string(), qfreq);
+        if let Some(&prev) = self.last_event_ts.get(&key)
+            && now.saturating_sub(prev) < 1
+        {
+            return;
+        }
+        self.last_event_ts.insert(key, now);
+
+        let need_hdr = !self.events_path.exists();
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.events_path)
+        {
+            use std::io::Write;
+            if need_hdr {
+                let _ = writeln!(
+                    f,
+                    "# ts\tzone\tband\tfreq_hz\trssi_dbm\tproto\thex_sig\tdetail\tpulses\tshort_us\tlong_us\twaveform_hex"
+                );
+            }
+            let wf_hex = pack_waveform_hex(&burst.waveform);
+            let _ = writeln!(
+                f,
+                "{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                now,
+                san(&self.active_zone.name),
+                san(band_id),
+                burst.freq_hz,
+                burst.rssi_dbm,
+                san(&burst.proto_hint),
+                san(&burst.hex_sig),
+                san(&burst.detail),
+                burst.pulses,
+                burst.short_us,
+                burst.long_us,
+                wf_hex,
+            );
         }
     }
 

@@ -1,9 +1,12 @@
 //! Sub-GHz OOK/ASK & 2-FSK pulse-width extractor and protocol decoders.
 //!
 //! Decodes:
-//! - EV1527 / PT2262 / Princeton 24-bit fixed-code remotes (addr + button).
-//! - Nexus / Rubicson / Digoo 36-bit PPM weather sensors (channel, temp °C, humidity %, battery).
-//! - Generic OOK/FSK timing summary + compact 64-point waveform preview for the UI inspector.
+//! - **KeeLoq 66-bit** rolling-code remotes (plaintext 28-bit serial + 4-bit button + encrypted hopping code).
+//! - **KlikAanKlikUit / Nexa / Intertechno** 32-bit AC smart-home remotes (26-bit ID, group, ON/OFF, unit).
+//! - **Nexus / Rubicson / Digoo** 36-bit PPM weather sensors (channel, temp °C, humidity %, battery).
+//! - **Prologue / Alecto** 36-bit PPM weather sensors (type, ID, channel, temp °C, humidity %, battery).
+//! - **EV1527 / PT2262 / Princeton** 24-bit fixed-code remotes (addr + button).
+//! - Generic OOK/FSK timing summary + trimmed raw burst hex + noise rejection + 64-point waveform preview.
 
 use crate::cc1101::SubMod;
 
@@ -13,10 +16,13 @@ pub const WAVEFORM_LEN: usize = 64;
 pub struct DecodedBurst {
     pub proto_name: String,
     pub detail: String,
+    /// Real decoded payload hex (or trimmed active burst bytes when unknown protocol).
     pub hex_sig: String,
     pub short_us: u32,
     pub long_us: u32,
     pub pulses: u32,
+    /// True when the capture looks like an unmodulated RFI/CW spike (< 8 OOK pulses) rather than a real packet.
+    pub is_noise: bool,
     /// Compact 0/1 waveform sample for on-screen pulse visualizer.
     pub waveform: [u8; WAVEFORM_LEN],
 }
@@ -62,7 +68,6 @@ pub fn build_waveform(raw: &[u8]) -> [u8; WAVEFORM_LEN] {
         return out;
     }
 
-    // Find first rising edge so we center the preview on the actual signal.
     let mut start_bit = 0usize;
     for i in 0..total_bits {
         let bit = (raw[i / 8] >> (7 - (i % 8))) & 1;
@@ -82,15 +87,38 @@ pub fn build_waveform(raw: &[u8]) -> [u8; WAVEFORM_LEN] {
     out
 }
 
+/// Extract up to 16 trimmed active bytes around the first non-trivial byte for real raw hex display.
+fn extract_raw_hex(raw: &[u8]) -> String {
+    let start = raw
+        .iter()
+        .position(|&b| b != 0x00 && b != 0xFF)
+        .unwrap_or(0);
+    let end = raw
+        .iter()
+        .rposition(|&b| b != 0x00 && b != 0xFF)
+        .map(|i| i + 1)
+        .unwrap_or(raw.len().min(4));
+    let slice = if end > start {
+        &raw[start..end.min(start + 16)]
+    } else {
+        &raw[..raw.len().min(4)]
+    };
+    let mut s = String::with_capacity(slice.len() * 2);
+    for &b in slice {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02X}");
+    }
+    if s.is_empty() { "0000".into() } else { s }
+}
+
 pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> DecodedBurst {
     let pulses = extract_pulses(raw, bit_us);
     let waveform = build_waveform(raw);
 
-    // Compute short & long pulse statistics from high/low durations in [100..2800] us.
     let mut durs: Vec<u32> = pulses
         .iter()
         .map(|&(_, d)| d)
-        .filter(|&d| (100..=2800).contains(&d))
+        .filter(|&d| (100..=4500).contains(&d))
         .collect();
     durs.sort_unstable();
     let (short_us, long_us) = if durs.len() >= 4 {
@@ -101,18 +129,36 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
         (0, 0)
     };
 
-    // Stable fallback FNV-1a signature
-    let mut sig: u32 = 0x811c_9dc5;
-    for &b in raw {
-        if b != 0x00 && b != 0xFF {
-            sig ^= b as u32;
-            sig = sig.wrapping_mul(0x0100_0193);
-        }
-    }
-    let fallback_hex = format!("{:06X}", sig & 0x00FF_FFFF);
-
     if m == SubMod::Ook {
-        // 1. Try Nexus / Rubicson 36-bit PPM Weather Sensor first (distinctive 36-bit PPM).
+        // 1. KeeLoq 66-bit rolling code (distinctive 66 PWM bits after preamble+header)
+        if let Some(kl) = decode_keeloq(&pulses) {
+            return DecodedBurst {
+                proto_name: "KeeLoq 66b [ENC]".into(),
+                detail: kl.detail,
+                hex_sig: kl.hex_sig,
+                short_us,
+                long_us,
+                pulses: pulses.len() as u32,
+                is_noise: false,
+                waveform,
+            };
+        }
+
+        // 2. KlikAanKlikUit / Nexa / Intertechno 32-bit AC remote (64 pulse pairs)
+        if let Some(kk) = decode_kaku_nexa(&pulses) {
+            return DecodedBurst {
+                proto_name: "KaKu/Nexa 32b".into(),
+                detail: kk.detail,
+                hex_sig: kk.hex_sig,
+                short_us,
+                long_us,
+                pulses: pulses.len() as u32,
+                is_noise: false,
+                waveform,
+            };
+        }
+
+        // 3. Nexus / Rubicson / Digoo 36-bit PPM Weather Sensor
         if let Some(w) = decode_nexus_weather(&pulses) {
             return DecodedBurst {
                 proto_name: "Nexus Weather".into(),
@@ -121,11 +167,26 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
                 short_us,
                 long_us,
                 pulses: pulses.len() as u32,
+                is_noise: false,
                 waveform,
             };
         }
 
-        // 2. Try EV1527 / PT2262 / Princeton 24-bit PWM fixed-code remote.
+        // 4. Prologue / Alecto 36-bit PPM Weather Sensor
+        if let Some(p) = decode_prologue_weather(&pulses) {
+            return DecodedBurst {
+                proto_name: "Prologue Weather".into(),
+                detail: p.detail,
+                hex_sig: p.hex_sig,
+                short_us,
+                long_us,
+                pulses: pulses.len() as u32,
+                is_noise: false,
+                waveform,
+            };
+        }
+
+        // 5. EV1527 / PT2262 / Princeton 24-bit PWM fixed-code remote
         if let Some(ev) = decode_ev1527(&pulses) {
             return DecodedBurst {
                 proto_name: "EV1527 24b".into(),
@@ -134,10 +195,13 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
                 short_us,
                 long_us,
                 pulses: pulses.len() as u32,
+                is_noise: false,
                 waveform,
             };
         }
     }
+
+    let is_noise = m == SubMod::Ook && (pulses.len() < 8 || short_us == 0);
 
     let proto_name = match m {
         SubMod::Ook => {
@@ -145,6 +209,8 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
                 "Weather/OOK".into()
             } else if pulses.len() >= 20 {
                 "Keyfob/OOK".into()
+            } else if pulses.len() >= 8 {
+                "Short OOK".into()
             } else {
                 "CW/Carrier".into()
             }
@@ -154,6 +220,8 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
                 "868 FSK/Sensor".into()
             } else if (446_000_000..=446_200_000).contains(&freq_hz) {
                 "PMR446 Carrier".into()
+            } else if (433_850_000..=434_000_000).contains(&freq_hz) && pulses.len() >= 30 {
+                "433 FSK/TPMS?".into()
             } else {
                 "2-FSK Burst".into()
             }
@@ -169,23 +237,26 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
     DecodedBurst {
         proto_name,
         detail,
-        hex_sig: fallback_hex,
+        hex_sig: extract_raw_hex(raw),
         short_us,
         long_us,
         pulses: pulses.len() as u32,
+        is_noise,
         waveform,
     }
 }
 
-/// Decode EV1527 / PT2262 24-bit PWM frames:
-/// Sync: short HIGH + long LOW (>= 3500 us) followed by 24 (HIGH, LOW) pairs
-/// where `0` = short HIGH / long LOW (H < L) and `1` = long HIGH / short LOW (H > L).
+struct ProtoDecoded {
+    detail: String,
+    hex_sig: String,
+}
+
+/// Decode EV1527 / PT2262 24-bit PWM frames.
 fn decode_ev1527(pulses: &[(bool, u32)]) -> Option<u32> {
     if pulses.len() < 50 {
         return None;
     }
     for start in 0..pulses.len().saturating_sub(48) {
-        // Look for sync gap: LOW >= 3200 us right before the first HIGH bit.
         let (is_hi, dur) = pulses[start];
         if is_hi || dur < 3_200 {
             continue;
@@ -223,23 +294,123 @@ fn decode_ev1527(pulses: &[(bool, u32)]) -> Option<u32> {
     None
 }
 
-struct WeatherDecoded {
-    detail: String,
-    hex_sig: String,
+/// Decode KlikAanKlikUit / Nexa / Intertechno AC 32-bit Manchester-PPM frames:
+/// Sync: short HIGH (~200-450 us) + sync LOW (~2100-3200 us), followed by 32 logical bits
+/// where each bit is two (HIGH, LOW) pulses:
+/// - `0` = (H, shortL 150..600us) + (H, longL 950..1700us)
+/// - `1` = (H, longL 950..1700us) + (H, shortL 150..600us)
+fn decode_kaku_nexa(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
+    if pulses.len() < 130 {
+        return None;
+    }
+    for start in 0..pulses.len().saturating_sub(129) {
+        let (is_hi, dur) = pulses[start];
+        if is_hi || !(2_000..=3_400).contains(&dur) {
+            continue;
+        }
+        let mut bits: u32 = 0;
+        let mut ok = true;
+        for bit_i in 0..32 {
+            let idx = start + 1 + bit_i * 4;
+            if idx + 3 >= pulses.len() {
+                ok = false;
+                break;
+            }
+            let (h1, hd1) = pulses[idx];
+            let (l1, ld1) = pulses[idx + 1];
+            let (h2, hd2) = pulses[idx + 2];
+            let (l2, ld2) = pulses[idx + 3];
+            if !h1 || l1 || !h2 || l2 || !(150..=550).contains(&hd1) || !(150..=550).contains(&hd2) {
+                ok = false;
+                break;
+            }
+            let short1 = (150..=600).contains(&ld1);
+            let long1 = (900..=1_750).contains(&ld1);
+            let short2 = (150..=600).contains(&ld2);
+            let long2 = (900..=1_750).contains(&ld2);
+            bits <<= 1;
+            if short1 && long2 {
+                // bit 0
+            } else if long1 && short2 {
+                bits |= 1;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && bits != 0 && bits != u32::MAX {
+            let id = bits >> 6;
+            let group = ((bits >> 5) & 1) != 0;
+            let on = ((bits >> 4) & 1) != 0;
+            let unit = (bits & 0xF) + 1;
+            let cmd = if on { "ON" } else { "OFF" };
+            let grp = if group { " GRP" } else { "" };
+            return Some(ProtoDecoded {
+                detail: format!("ID:{id:07X} U{unit} {cmd}{grp}"),
+                hex_sig: format!("{bits:08X}"),
+            });
+        }
+    }
+    None
 }
 
-/// Decode Nexus / Rubicson / Digoo 36-bit PPM temperature & humidity sensors:
-/// Sync: LOW >= 3200 us, followed by 36 pulses of constant ~500 us HIGH +
-/// `0` (~900–1400 us LOW) or `1` (~1700–2500 us LOW).
-/// Bit layout (36 bits MSB-first):
-/// - [35..28]: 8-bit sensor ID
-/// - [27]: battery OK (1=OK, 0=LOW)
-/// - [26]: 0
-/// - [25..24]: channel (0..2 -> Ch 1..3)
-/// - [23..12]: signed 12-bit temp in 0.1 °C
-/// - [11..8]: fixed 0b1111 marker
-/// - [7..0]: 8-bit humidity % (0..100)
-fn decode_nexus_weather(pulses: &[(bool, u32)]) -> Option<WeatherDecoded> {
+/// Decode KeeLoq 66-bit rolling-code header + plaintext serial/button (HCS301/HCS200):
+/// Header LOW (~2500-5500 us) followed by 66 PWM (HIGH, LOW) bit pairs (LSB-first):
+/// - `1` = short HIGH (~250-550 us) + long LOW (~650-1200 us)
+/// - `0` = long HIGH (~650-1200 us) + short LOW (~250-550 us)
+/// Bits 0..32: encrypted hopping code; Bits 32..60: 28-bit Serial; Bits 60..64: Button; 64..66: status.
+fn decode_keeloq(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
+    if pulses.len() < 134 {
+        return None;
+    }
+    for start in 0..pulses.len().saturating_sub(132) {
+        let (is_hi, dur) = pulses[start];
+        if is_hi || !(2_500..=5_500).contains(&dur) {
+            continue;
+        }
+        let mut hop: u32 = 0;
+        let mut fix: u64 = 0;
+        let mut ok = true;
+        for bit_i in 0..66 {
+            let idx = start + 1 + bit_i * 2;
+            if idx + 1 >= pulses.len() {
+                ok = false;
+                break;
+            }
+            let (hf, hd) = pulses[idx];
+            let (lf, ld) = pulses[idx + 1];
+            if !hf || lf || hd < 200 || ld < 200 || hd > 1_400 || ld > 1_400 {
+                ok = false;
+                break;
+            }
+            if hd.abs_diff(ld) < 180 {
+                ok = false;
+                break;
+            }
+            // KeeLoq PWM: short HIGH / long LOW = 1; long HIGH / short LOW = 0
+            let bit = if hd < ld { 1u64 } else { 0u64 };
+            if bit_i < 32 {
+                hop |= (bit as u32) << bit_i;
+            } else {
+                fix |= bit << (bit_i - 32);
+            }
+        }
+        if ok && hop != 0 {
+            let serial = (fix & 0x0FFF_FFFF) as u32;
+            let btn = ((fix >> 28) & 0xF) as u8;
+            let vlow = ((fix >> 32) & 1) != 0;
+            let bat = if vlow { " LOWBAT" } else { "" };
+            return Some(ProtoDecoded {
+                detail: format!("SN:{serial:07X} Btn:{btn:X} Hop:{hop:08X}{bat}"),
+                hex_sig: format!("{serial:07X}{btn:X}{hop:08X}"),
+            });
+        }
+    }
+    None
+}
+
+/// Decode Nexus / Rubicson / Digoo 36-bit PPM weather sensors.
+fn decode_nexus_weather(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
     if pulses.len() < 73 {
         return None;
     }
@@ -279,7 +450,6 @@ fn decode_nexus_weather(pulses: &[(bool, u32)]) -> Option<WeatherDecoded> {
         let marker = ((bits >> 8) & 0xF) as u8;
         let humidity = (bits & 0xFF) as u8;
         let raw_temp = ((bits >> 12) & 0xFFF) as i16;
-        // Sign-extend 12-bit two's complement
         let signed_temp = if (raw_temp & 0x800) != 0 {
             raw_temp | !0x0FFF
         } else {
@@ -287,15 +457,76 @@ fn decode_nexus_weather(pulses: &[(bool, u32)]) -> Option<WeatherDecoded> {
         };
         let temp_c = signed_temp as f32 * 0.1;
 
-        // Sanity bounds validate Nexus frame reliably (marker 0xF, realistic temp & humidity).
         if marker == 0xF && (-45.0..=65.0).contains(&temp_c) && humidity <= 100 {
             let id = ((bits >> 28) & 0xFF) as u8;
             let batt = ((bits >> 27) & 1) != 0;
             let ch = (((bits >> 24) & 0x03) + 1) as u8;
             let batt_s = if batt { "" } else { " LOWBAT" };
-            return Some(WeatherDecoded {
-                detail: format!("Ch{ch} {temp_c:.1}C {humidity}%{batt_s}"),
-                hex_sig: format!("{id:02X}{:04X}", (bits >> 12) & 0xFFFF),
+            return Some(ProtoDecoded {
+                detail: format!("ID:{id:02X} Ch{ch} {temp_c:.1}C {humidity}%{batt_s}"),
+                hex_sig: format!("{bits:09X}"),
+            });
+        }
+    }
+    None
+}
+
+/// Decode Prologue / Alecto 36-bit PPM weather sensors:
+/// Sync: LOW >= 7000 us, 36 bits of ~500 us HIGH + `0` (1500..2500 us LOW) / `1` (3200..4600 us LOW).
+/// Layout: [35..32] type (5 or 9), [31..24] ID, [23] batt, [22] btn, [21..20] ch, [19..8] signed temp*0.1C, [7..0] hum%.
+fn decode_prologue_weather(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
+    if pulses.len() < 73 {
+        return None;
+    }
+    for start in 0..pulses.len().saturating_sub(72) {
+        let (is_hi, dur) = pulses[start];
+        if is_hi || dur < 6_500 {
+            continue;
+        }
+        let mut bits: u64 = 0;
+        let mut ok = true;
+        for bit_i in 0..36 {
+            let idx = start + 1 + bit_i * 2;
+            if idx + 1 >= pulses.len() {
+                ok = false;
+                break;
+            }
+            let (h_flag, h_dur) = pulses[idx];
+            let (l_flag, l_dur) = pulses[idx + 1];
+            if !h_flag || l_flag || !(250..=850).contains(&h_dur) {
+                ok = false;
+                break;
+            }
+            bits <<= 1;
+            if (1_500..=2_550).contains(&l_dur) {
+                // bit 0
+            } else if (3_200..=4_700).contains(&l_dur) {
+                bits |= 1;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let ptype = ((bits >> 32) & 0xF) as u8;
+        let id = ((bits >> 24) & 0xFF) as u8;
+        let batt = ((bits >> 23) & 1) != 0;
+        let ch = (((bits >> 20) & 0x03) + 1) as u8;
+        let raw_temp = ((bits >> 8) & 0xFFF) as i16;
+        let signed_temp = if (raw_temp & 0x800) != 0 {
+            raw_temp | !0x0FFF
+        } else {
+            raw_temp
+        };
+        let temp_c = signed_temp as f32 * 0.1;
+        let hum = (bits & 0xFF) as u8;
+        if (ptype == 0x5 || ptype == 0x9) && (-45.0..=65.0).contains(&temp_c) && hum <= 100 {
+            let batt_s = if batt { "" } else { " LOWBAT" };
+            return Some(ProtoDecoded {
+                detail: format!("ID:{id:02X} Ch{ch} {temp_c:.1}C {hum}%{batt_s}"),
+                hex_sig: format!("{bits:09X}"),
             });
         }
     }
@@ -320,12 +551,11 @@ mod tests {
 
     #[test]
     fn decodes_ev1527_24bit_remote() {
-        // bit_us = 100 us -> sync LOW 6000 us (60 bits), then 24 bits: 0=(3H,9L), 1=(9H,3L)
         let target: u32 = 0xA4F209;
         let mut raw = Vec::new();
         let (mut acc, mut cnt) = (0u8, 0u8);
         push_bits(&mut raw, &mut acc, &mut cnt, true, 3);
-        push_bits(&mut raw, &mut acc, &mut cnt, false, 60); // 6 ms sync
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 60);
         for i in (0..24).rev() {
             let b = ((target >> i) & 1) != 0;
             if b {
@@ -343,26 +573,110 @@ mod tests {
         assert_eq!(d.proto_name, "EV1527 24b");
         assert_eq!(d.hex_sig, "A4F209");
         assert_eq!(d.detail, "Addr A4F20 · Btn 9");
+        assert!(!d.is_noise);
     }
 
     #[test]
     fn decodes_nexus_weather_sensor() {
-        // ID=0x42, batt=1, ch=0 (Ch1), temp=+21.4 C (214 = 0x0D6), marker=0xF, hum=48% (0x30)
-        let frame: u64 = (0x42u64 << 28) | (1u64 << 27) | (0u64 << 24) | (214u64 << 12) | (0xFu64 << 8) | 48u64;
+        let frame: u64 =
+            (0x42u64 << 28) | (1u64 << 27) | (0u64 << 24) | (214u64 << 12) | (0xFu64 << 8) | 48u64;
         let mut raw = Vec::new();
         let (mut acc, mut cnt) = (0u8, 0u8);
         push_bits(&mut raw, &mut acc, &mut cnt, true, 5);
-        push_bits(&mut raw, &mut acc, &mut cnt, false, 40); // 4 ms sync
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 40);
         for i in (0..36).rev() {
             let b = ((frame >> i) & 1) != 0;
-            push_bits(&mut raw, &mut acc, &mut cnt, true, 5); // 500 us high
-            push_bits(&mut raw, &mut acc, &mut cnt, false, if b { 20 } else { 10 }); // 2000 / 1000 us low
+            push_bits(&mut raw, &mut acc, &mut cnt, true, 5);
+            push_bits(&mut raw, &mut acc, &mut cnt, false, if b { 20 } else { 10 });
         }
         push_bits(&mut raw, &mut acc, &mut cnt, true, 5);
         push_bits(&mut raw, &mut acc, &mut cnt, false, 16);
 
         let d = decode_burst(433_920_000, SubMod::Ook, &raw, 100);
         assert_eq!(d.proto_name, "Nexus Weather");
-        assert_eq!(d.detail, "Ch1 21.4C 48%");
+        assert_eq!(d.detail, "ID:42 Ch1 21.4C 48%");
+    }
+
+    #[test]
+    fn decodes_kaku_nexa_32bit_remote() {
+        // ID=0x123456, group=0, on=1, unit=2 (bits 0..3 = 1)
+        let frame: u32 = (0x0012_3456u32 << 6) | (0 << 5) | (1 << 4) | 1;
+        let mut raw = Vec::new();
+        let (mut acc, mut cnt) = (0u8, 0u8);
+        push_bits(&mut raw, &mut acc, &mut cnt, true, 3);
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 26); // 2600 us sync
+        for i in (0..32).rev() {
+            let b = ((frame >> i) & 1) != 0;
+            if b {
+                push_bits(&mut raw, &mut acc, &mut cnt, true, 3);
+                push_bits(&mut raw, &mut acc, &mut cnt, false, 13);
+                push_bits(&mut raw, &mut acc, &mut cnt, true, 3);
+                push_bits(&mut raw, &mut acc, &mut cnt, false, 3);
+            } else {
+                push_bits(&mut raw, &mut acc, &mut cnt, true, 3);
+                push_bits(&mut raw, &mut acc, &mut cnt, false, 3);
+                push_bits(&mut raw, &mut acc, &mut cnt, true, 3);
+                push_bits(&mut raw, &mut acc, &mut cnt, false, 13);
+            }
+        }
+        push_bits(&mut raw, &mut acc, &mut cnt, true, 3);
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 16);
+
+        let d = decode_burst(433_920_000, SubMod::Ook, &raw, 100);
+        assert_eq!(d.proto_name, "KaKu/Nexa 32b");
+        assert_eq!(d.detail, "ID:0123456 U2 ON");
+    }
+
+    #[test]
+    fn decodes_keeloq_66bit_rolling_code() {
+        let hop: u32 = 0xCAFE_BABE;
+        let serial: u32 = 0x01A2_3B4C;
+        let btn: u32 = 0x4;
+        let fix: u64 = (serial as u64) | ((btn as u64) << 28);
+        let mut raw = Vec::new();
+        let (mut acc, mut cnt) = (0u8, 0u8);
+        push_bits(&mut raw, &mut acc, &mut cnt, true, 4);
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 40); // 4 ms header
+        for i in 0..66 {
+            let b = if i < 32 {
+                ((hop >> i) & 1) != 0
+            } else {
+                ((fix >> (i - 32)) & 1) != 0
+            };
+            if b {
+                push_bits(&mut raw, &mut acc, &mut cnt, true, 4);
+                push_bits(&mut raw, &mut acc, &mut cnt, false, 8);
+            } else {
+                push_bits(&mut raw, &mut acc, &mut cnt, true, 8);
+                push_bits(&mut raw, &mut acc, &mut cnt, false, 4);
+            }
+        }
+        push_bits(&mut raw, &mut acc, &mut cnt, true, 4);
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 16);
+
+        let d = decode_burst(433_920_000, SubMod::Ook, &raw, 100);
+        assert_eq!(d.proto_name, "KeeLoq 66b [ENC]");
+        assert_eq!(d.detail, "SN:1A23B4C Btn:4 Hop:CAFEBABE");
+    }
+
+    #[test]
+    fn decodes_prologue_weather_sensor() {
+        // type=9, id=0x7A, batt=1, ch=1 (Ch2), temp=18.5C (185), hum=62%
+        let frame: u64 = (9u64 << 32) | (0x7Au64 << 24) | (1u64 << 23) | (1u64 << 20) | (185u64 << 8) | 62u64;
+        let mut raw = Vec::new();
+        let (mut acc, mut cnt) = (0u8, 0u8);
+        push_bits(&mut raw, &mut acc, &mut cnt, true, 5);
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 85); // 8.5 ms sync
+        for i in (0..36).rev() {
+            let b = ((frame >> i) & 1) != 0;
+            push_bits(&mut raw, &mut acc, &mut cnt, true, 5);
+            push_bits(&mut raw, &mut acc, &mut cnt, false, if b { 40 } else { 20 });
+        }
+        push_bits(&mut raw, &mut acc, &mut cnt, true, 5);
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 16);
+
+        let d = decode_burst(433_920_000, SubMod::Ook, &raw, 100);
+        assert_eq!(d.proto_name, "Prologue Weather");
+        assert_eq!(d.detail, "ID:7A Ch2 18.5C 62%");
     }
 }

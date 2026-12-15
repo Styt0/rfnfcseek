@@ -523,14 +523,23 @@ fn worker_main(
                         cfg.freq_hz = best_freq;
                         status = CapStatus::Burst;
                         if let Ok(burst) = radio.capture_burst(best_freq, best_rssi, cfg.sub_mod) {
-                            if let Ok(mut st) = store.lock() {
-                                st.active_zone.record_burst(band.id, &burst);
+                            if burst.is_noise {
+                                status = CapStatus::Scanning;
+                                status_line = format!(
+                                    "Ignored RFI/CW ({:.0}dBm) · {chip_info}",
+                                    burst.rssi_dbm
+                                );
+                            } else {
+                                if let Ok(mut st) = store.lock() {
+                                    st.active_zone.record_burst(band.id, &burst);
+                                    st.log_burst_event(band.id, &burst);
+                                }
+                                status_line = format!(
+                                    "{} · {} ({:.0}dBm)",
+                                    burst.proto_hint, burst.hex_sig, burst.rssi_dbm
+                                );
+                                last_burst = Some(burst);
                             }
-                            status_line = format!(
-                                "{} · {} ({:.0}dBm)",
-                                burst.proto_hint, burst.hex_sig, burst.rssi_dbm
-                            );
-                            last_burst = Some(burst);
                         }
                     } else {
                         status = CapStatus::Scanning;
@@ -554,12 +563,18 @@ fn worker_main(
                     if dbm - noise_dbm >= cfg.threshold_db as f32 {
                         status = CapStatus::Burst;
                         if let Ok(burst) = radio.capture_burst(cfg.freq_hz, dbm, cfg.sub_mod) {
-                            if let Ok(mut st) = store.lock() {
-                                st.active_zone.record_burst(band.id, &burst);
+                            if !burst.is_noise {
+                                if let Ok(mut st) = store.lock() {
+                                    st.active_zone.record_burst(band.id, &burst);
+                                    st.log_burst_event(band.id, &burst);
+                                }
+                                status_line =
+                                    format!("Burst: {} · {}", burst.proto_hint, burst.hex_sig);
+                                last_burst = Some(burst);
+                            } else {
+                                status = CapStatus::Holding;
+                                status_line = format!("CW/RFI {:.0}dBm (no OOK) · {chip_info}", dbm);
                             }
-                            status_line =
-                                format!("Burst: {} · {}", burst.proto_hint, burst.hex_sig);
-                            last_burst = Some(burst);
                         }
                     } else {
                         status = CapStatus::Holding;

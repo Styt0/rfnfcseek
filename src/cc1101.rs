@@ -143,6 +143,7 @@ pub struct BurstCapture {
     pub short_us: u32,
     pub long_us: u32,
     pub pulses: u32,
+    pub is_noise: bool,
     pub waveform: [u8; WAVEFORM_LEN],
 }
 
@@ -332,6 +333,7 @@ impl SubRadio for HwCc1101 {
             short_us: d.short_us,
             long_us: d.long_us,
             pulses: d.pulses,
+            is_noise: d.is_noise,
             waveform: d.waveform,
         })
     }
@@ -436,6 +438,7 @@ impl SubRadio for MockCc1101 {
             short_us: s_us,
             long_us: l_us,
             pulses: p,
+            is_noise: false,
             waveform: wf,
         })
     }
