@@ -1,10 +1,12 @@
-//! CapSeek — Ultra-Low-Power Sub-GHz (CC1101) & NFC (ST25R3916) Monitor for Cardputer Zero Cap.
+//! RfNfcSeek — Sub-GHz (CC1101) Monitor & Full NFC Suite (ST25R3916) for Cardputer Zero Cap.
 //!
 //! Built on Gh0st OS SDK v1 (`gh0st-app`):
 //! - Sub-GHz CC1101 (`/dev/spidev0.1`): 433/868/315/915 ISM & PMR446 RSSI sweep + OOK/FSK burst
-//!   logger with persistent location Zones.
-//! - NFC ST25R3916 (`/dev/spidev0.2`): ISO14443A UID + tag classification + NDEF reader + Tag vault.
-//! - Active-only lifecycle powers down both Cap chips (<1 uA) when paused or in background.
+//!   decoder (EV1527, Nexus Weather), waveform inspector, and persistent location Zones.
+//! - Full NFC Suite ST25R3916 (`/dev/spidev0.2`): ISO14443A 4/7/10-byte UID + deep Type 2 memory
+//!   dump + NDEF URI/Text writer + Tag Copy + Magic Gen1A/Gen2 UID Clone + Hardware Card Emulation
+//!   + Hex & ASCII Dump Inspector + persistent Tag Vault.
+//! - Active-only lifecycle automatically powers down the Cap 5V rail when paused or in background.
 
 mod cc1101;
 mod decoder;
@@ -18,14 +20,15 @@ use decoder::WAVEFORM_LEN;
 use engine::{CapCmd, CapConfig, CapEngine, CapMode, CapStatus, CapTelemetry, SPECTRUM_BINS};
 use gh0st_app::gfx::Rect;
 use gh0st_app::prelude::*;
+use st25r3916::{EmulateProfile, NfcOpRequest};
 use std::sync::{Arc, Mutex};
 use store::{CapStore, SavedNfcTag, SubSignalEntry, ZoneSummary};
 
-const KEY_BAND_IDX: &str = "capseek.band_idx";
-const KEY_THRESH: &str = "capseek.thresh_db";
-const KEY_ZONE_ID: &str = "capseek.zone_id";
-const KEY_AWAKE: &str = "capseek.awake";
-const KEY_DEMO: &str = "capseek.demo";
+const KEY_BAND_IDX: &str = "rfnfcseek.band_idx";
+const KEY_THRESH: &str = "rfnfcseek.thresh_db";
+const KEY_ZONE_ID: &str = "rfnfcseek.zone_id";
+const KEY_AWAKE: &str = "rfnfcseek.awake";
+const KEY_DEMO: &str = "rfnfcseek.demo";
 
 // Main page commands
 const CMD_SWITCH_MODE: u32 = 1;
@@ -40,11 +43,25 @@ const CMD_RECONNECT: u32 = 9;
 const CMD_KEEP_AWAKE: u32 = 10;
 const CMD_INSPECT_BURST: u32 = 11;
 
-// Log / Vault / Zones commands
+// NFC Suite commands on main page
+const CMD_NFC_WRITE_URI: u32 = 20;
+const CMD_NFC_WRITE_TXT: u32 = 21;
+const CMD_NFC_COPY: u32 = 22;
+const CMD_NFC_CLONE_MAGIC: u32 = 23;
+const CMD_NFC_EMULATE: u32 = 24;
+const CMD_NFC_HEX: u32 = 25;
+const CMD_NFC_ERASE: u32 = 26;
+const CMD_NFC_CANCEL: u32 = 27;
+
+// Sub-page commands
 const LOG_SKIP: u32 = 101;
 const LOG_CLEAR: u32 = 102;
 const NFC_RENAME: u32 = 201;
 const NFC_DELETE: u32 = 202;
+const DET_EMUL: u32 = 210;
+const DET_COPY: u32 = 211;
+const DET_CLONE: u32 = 212;
+const DET_HEX: u32 = 213;
 const ZN_NEW: u32 = 301;
 const ZN_RENAME: u32 = 302;
 const ZN_DELETE: u32 = 303;
@@ -53,6 +70,8 @@ const ZN_DELETE: u32 = 303;
 enum Pending {
     TuneSub(u32),
     ZoneChanged,
+    NfcOp(NfcOpRequest, String),
+    NfcEmulate(EmulateProfile),
 }
 
 fn fmt_mhz(hz: u32) -> String {
@@ -61,7 +80,7 @@ fn fmt_mhz(hz: u32) -> String {
     format!("{m}.{k:03}")
 }
 
-struct CapSeekPage {
+struct RfNfcSeekPage {
     sim_mode: bool,
     mode: CapMode,
     scanning: bool,
@@ -82,7 +101,7 @@ struct CapSeekPage {
     last_seq: u64,
 }
 
-impl CapSeekPage {
+impl RfNfcSeekPage {
     fn new(sim_mode: bool) -> Self {
         let b = &SUB_BANDS[0];
         let cfg = CapConfig {
@@ -118,8 +137,16 @@ impl CapSeekPage {
     fn refresh_ctx(&mut self) {
         self.ctx_str = match self.mode {
             CapMode::SubGhz => format!("{} · {}", self.tel.zone_name, SUB_BANDS[self.band_idx].name),
-            CapMode::Nfc => "NFC 13.56".into(),
+            CapMode::Nfc => match self.tel.status {
+                CapStatus::NfcEmulating => "NFC Emulate".into(),
+                CapStatus::NfcWriting => "NFC Write".into(),
+                _ => "NFC 13.56 Suite".into(),
+            },
         };
+    }
+
+    fn nfc_busy(&self) -> bool {
+        matches!(self.tel.status, CapStatus::NfcWriting | CapStatus::NfcEmulating)
     }
 
     fn start_engine(&mut self, cx: &mut Cx) {
@@ -181,9 +208,9 @@ impl CapSeekPage {
     }
 }
 
-impl Page for CapSeekPage {
+impl Page for RfNfcSeekPage {
     fn title(&self) -> &str {
-        "CapSeek"
+        "RfNfcSeek"
     }
 
     fn icon(&self) -> &str {
@@ -202,6 +229,8 @@ impl Page for CapSeekPage {
         match self.tel.status {
             CapStatus::Burst => Some(("BURST", Tone::Ok)),
             CapStatus::TagFound => Some(("TAG", Tone::Ok)),
+            CapStatus::NfcEmulating => Some(("EMUL", Tone::Ok)),
+            CapStatus::NfcWriting => Some(("WRITE", Tone::Warning)),
             CapStatus::Scanning => Some(("MON", Tone::Info)),
             CapStatus::NfcPolling => Some(("NFC", Tone::Info)),
             CapStatus::Holding => Some(("HOLD", Tone::Warning)),
@@ -212,7 +241,7 @@ impl Page for CapSeekPage {
     }
 
     fn about(&self) -> &str {
-        "Sub-GHz (CC1101) & NFC (ST25R3916) monitor for the Cardputer Zero Cap. 5 switches Sub-GHz/NFC, 6 toggles Scan/Poll, 7 opens Log/Vault."
+        "Sub-GHz (CC1101) monitor & full NFC suite (ST25R3916: Read, Dump, Write, Copy, Magic Clone & Emulate). 5 switches Sub-GHz/NFC, 6 toggles Scan/Stop, 7 opens Log/Vault."
     }
 
     fn bars(&self) -> Bars {
@@ -220,9 +249,14 @@ impl Page for CapSeekPage {
             CapMode::SubGhz => "NFC",
             CapMode::Nfc => "SubGHz",
         };
-        let scan_lbl = match self.mode {
-            CapMode::SubGhz => "Mon",
-            CapMode::Nfc => "Poll",
+        let (scan_lbl, scan_cmd, scan_on) = if self.mode == CapMode::Nfc && self.nfc_busy() {
+            ("Stop", CMD_NFC_CANCEL, true)
+        } else {
+            let lbl = match self.mode {
+                CapMode::SubGhz => "Mon",
+                CapMode::Nfc => "Poll",
+            };
+            (lbl, CMD_TOGGLE_SCAN, self.scanning)
         };
         let log_lbl = match self.mode {
             CapMode::SubGhz => "Log",
@@ -230,17 +264,19 @@ impl Page for CapSeekPage {
         };
         Bars::top()
             .chip(5, Chip::new("repeat", mode_lbl).runs(CMD_SWITCH_MODE))
-            .chip(
-                6,
-                Chip::new("radar", scan_lbl)
-                    .runs(CMD_TOGGLE_SCAN)
-                    .on(self.scanning),
-            )
+            .chip(6, Chip::new("radar", scan_lbl).runs(scan_cmd).on(scan_on))
             .chip(7, Chip::new("list", log_lbl).runs(CMD_OPEN_LOG))
     }
 
     fn commands(&self, c: &mut Commands) {
-        c.group("Cap");
+        let has_tag = self.tel.last_tag.is_some();
+        let has_dump = self
+            .tel
+            .last_tag
+            .as_ref()
+            .is_some_and(|t| !t.dump_bytes.is_empty());
+
+        c.group("RF + NFC Cap");
         c.add(Command::action(CMD_SWITCH_MODE, "Switch Sub-GHz / NFC").keys("m"));
         c.add(
             Command::action(CMD_INSPECT_BURST, "Inspect last burst")
@@ -251,6 +287,35 @@ impl Page for CapSeekPage {
         c.add(Command::action(CMD_OPEN_LOG, "Sub-GHz signal log").keys("l").opens());
         c.add(Command::action(CMD_NFC_VAULT, "NFC tag vault").keys("n").opens());
         c.add(Command::action(CMD_ZONES, "Sub-GHz zones").keys("o").opens());
+
+        c.group("NFC Suite");
+        c.add(Command::action(CMD_NFC_WRITE_URI, "Write NDEF URL").keys("w").opens());
+        c.add(Command::action(CMD_NFC_WRITE_TXT, "Write NDEF Text").keys("t").opens());
+        c.add(
+            Command::action(CMD_NFC_COPY, "Copy last tag (NTAG)")
+                .keys("c")
+                .enabled(has_dump),
+        );
+        c.add(
+            Command::action(CMD_NFC_CLONE_MAGIC, "Clone UID (Magic tag)")
+                .keys("u")
+                .enabled(has_tag),
+        );
+        c.add(
+            Command::action(CMD_NFC_EMULATE, "Emulate last tag")
+                .keys("e")
+                .enabled(has_tag),
+        );
+        c.add(
+            Command::action(CMD_NFC_HEX, "View NFC hex dump")
+                .keys("x")
+                .opens()
+                .enabled(has_dump),
+        );
+        c.add(Command::action(CMD_NFC_ERASE, "Erase / format NTAG").keys("d").confirm());
+        if self.nfc_busy() {
+            c.add(Command::action(CMD_NFC_CANCEL, "Cancel NFC op / stop emul").keys("q"));
+        }
 
         c.group("Sub-GHz Radio");
         c.add(Command::choice(CMD_BAND, "ISM Band", SUB_BANDS[self.band_idx].name).keys("b"));
@@ -302,7 +367,6 @@ impl Page for CapSeekPage {
             self.zone_id = g.active_zone.id.clone();
             self.tel.zone_name = g.active_zone.name.clone();
         }
-        self.refresh_ctx();
         match act {
             Some(Pending::TuneSub(hz)) => {
                 self.mode = CapMode::SubGhz;
@@ -314,8 +378,19 @@ impl Page for CapSeekPage {
             Some(Pending::ZoneChanged) => {
                 self.save_settings(cx);
             }
+            Some(Pending::NfcOp(op, label)) => {
+                self.mode = CapMode::Nfc;
+                self.scanning = true;
+                self.send(CapCmd::NfcStartOp(op, label));
+            }
+            Some(Pending::NfcEmulate(profile)) => {
+                self.mode = CapMode::Nfc;
+                self.scanning = true;
+                self.send(CapCmd::NfcStartEmulate(profile));
+            }
             None => {}
         }
+        self.refresh_ctx();
     }
 
     fn front(&mut self, in_front: bool, cx: &mut Cx) {
@@ -376,19 +451,90 @@ impl Page for CapSeekPage {
                             Arc::clone(&self.pending),
                             self.band_idx,
                         )),
-                        CapMode::Nfc => cx.push(NfcVaultPage::new(st)),
+                        CapMode::Nfc => cx.push(NfcVaultPage::new(st, Arc::clone(&self.pending))),
                     }
                 }
             }
             CMD_NFC_VAULT => {
                 if let Some(st) = self.store.as_ref().cloned() {
-                    cx.push(NfcVaultPage::new(st));
+                    cx.push(NfcVaultPage::new(st, Arc::clone(&self.pending)));
                 }
             }
             CMD_ZONES => {
                 if let Some(st) = self.store.as_ref().cloned() {
                     cx.push(ZonesPage::new(st, Arc::clone(&self.pending)));
                 }
+            }
+            CMD_NFC_WRITE_URI => {
+                let d = Dialog::text("Write NDEF URL", "https://cardputer.cc")
+                    .value("https://")
+                    .yes("write");
+                cx.ask(CMD_NFC_WRITE_URI, d);
+            }
+            CMD_NFC_WRITE_TXT => {
+                let d = Dialog::text("Write NDEF Text", "Hello from Cardputer Zero").yes("write");
+                cx.ask(CMD_NFC_WRITE_TXT, d);
+            }
+            CMD_NFC_COPY => {
+                if let Some(t) = self.tel.last_tag.clone() {
+                    self.mode = CapMode::Nfc;
+                    self.scanning = true;
+                    let op = NfcOpRequest::CopyDump {
+                        source_uid: t.uid_hex.clone(),
+                        source_type: t.tag_type.clone(),
+                        dump_bytes: t.dump_bytes,
+                    };
+                    self.send(CapCmd::NfcStartOp(op, format!("Copy {}", t.uid_hex)));
+                    cx.toast("Hold blank NTAG near Cap…");
+                }
+            }
+            CMD_NFC_CLONE_MAGIC => {
+                if let Some(t) = self.tel.last_tag.clone() {
+                    self.mode = CapMode::Nfc;
+                    self.scanning = true;
+                    let op = NfcOpRequest::CloneMagic {
+                        uid_hex: t.uid_hex.clone(),
+                        atqa: t.atqa.clone(),
+                        sak: t.sak.clone(),
+                        dump_bytes: t.dump_bytes,
+                    };
+                    self.send(CapCmd::NfcStartOp(op, format!("Magic Clone {}", t.uid_hex)));
+                    cx.toast("Hold Magic tag near Cap…");
+                }
+            }
+            CMD_NFC_EMULATE => {
+                if let Some(t) = self.tel.last_tag.clone() {
+                    self.mode = CapMode::Nfc;
+                    self.scanning = true;
+                    let prof = EmulateProfile {
+                        uid_hex: t.uid_hex,
+                        tag_type: t.tag_type,
+                        atqa: t.atqa,
+                        sak: t.sak,
+                        ndef_text: t.ndef_text,
+                        dump_bytes: t.dump_bytes,
+                    };
+                    self.send(CapCmd::NfcStartEmulate(prof));
+                    cx.toast("Emulating card — hold to reader");
+                }
+            }
+            CMD_NFC_HEX => {
+                if let Some(t) = self.tel.last_tag.clone() {
+                    cx.push(NfcHexPage::new(t.uid_hex, t.tag_type, t.dump_bytes));
+                }
+            }
+            CMD_NFC_ERASE => {
+                self.mode = CapMode::Nfc;
+                self.scanning = true;
+                self.send(CapCmd::NfcStartOp(
+                    NfcOpRequest::EraseType2,
+                    "Erase NTAG".into(),
+                ));
+                cx.toast("Hold target NTAG to erase…");
+            }
+            CMD_NFC_CANCEL => {
+                self.send(CapCmd::NfcCancelOp);
+                cx.toast("Stopped NFC operation");
             }
             CMD_BAND => {
                 let len = SUB_BANDS.len();
@@ -424,6 +570,36 @@ impl Page for CapSeekPage {
         }
     }
 
+    fn answer(&mut self, id: u32, answer: Answer, cx: &mut Cx) {
+        if let Answer::Yes(val) = answer {
+            let trimmed = val.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            match id {
+                CMD_NFC_WRITE_URI => {
+                    self.mode = CapMode::Nfc;
+                    self.scanning = true;
+                    self.send(CapCmd::NfcStartOp(
+                        NfcOpRequest::WriteUri(trimmed.clone()),
+                        format!("Write URL"),
+                    ));
+                    cx.toast("Hold target NTAG near Cap…");
+                }
+                CMD_NFC_WRITE_TXT => {
+                    self.mode = CapMode::Nfc;
+                    self.scanning = true;
+                    self.send(CapCmd::NfcStartOp(
+                        NfcOpRequest::WriteText(trimmed),
+                        "Write Text".into(),
+                    ));
+                    cx.toast("Hold target NTAG near Cap…");
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn key(&mut self, key: Key, _: &mut Cx) {
         if self.mode == CapMode::SubGhz {
             match key {
@@ -444,8 +620,12 @@ impl Page for CapSeekPage {
                 _ => {}
             }
         } else if key == Key::Enter {
-            self.scanning = !self.scanning;
-            self.send(CapCmd::SetScanning(self.scanning));
+            if self.nfc_busy() {
+                self.send(CapCmd::NfcCancelOp);
+            } else {
+                self.scanning = !self.scanning;
+                self.send(CapCmd::SetScanning(self.scanning));
+            }
         }
     }
 
@@ -551,56 +731,104 @@ impl Page for CapSeekPage {
                 t.f.small.draw_elided(ui.canvas(), x, r5.y + 12, &self.tel.status_line, w, scol);
             }
             CapMode::Nfc => {
-                // Clean NFC Inspector card
-                let r1 = ui.take(26);
-                let hdr = if let Some(tag) = &self.tel.last_tag {
-                    tag.tag_type.as_str()
-                } else {
-                    "NFC 13.56 MHz Ready"
+                // Header row (24 px)
+                let r1 = ui.take(24);
+                let (hdr, hcol) = match self.tel.status {
+                    CapStatus::NfcEmulating => ("Card Emulation Active", t.c.tone(Tone::Ok)),
+                    CapStatus::NfcWriting => (
+                        self.tel.nfc_op_label.as_deref().unwrap_or("NFC Write Ready"),
+                        t.c.tone(Tone::Warning),
+                    ),
+                    CapStatus::TagFound => (
+                        self.tel
+                            .last_tag
+                            .as_ref()
+                            .map(|t| t.tag_type.as_str())
+                            .unwrap_or("Tag Found"),
+                        t.c.tone(Tone::Ok),
+                    ),
+                    _ => (
+                        self.tel
+                            .last_tag
+                            .as_ref()
+                            .map(|t| t.tag_type.as_str())
+                            .unwrap_or("NFC 13.56 MHz Suite"),
+                        t.c.fg,
+                    ),
                 };
-                let hcol = if self.tel.status == CapStatus::TagFound {
-                    t.c.tone(Tone::Ok)
-                } else {
-                    t.c.fg
-                };
-                t.f.title.draw_elided(ui.canvas(), x, r1.y + 20, hdr, w, hcol);
+                t.f.title.draw_elided(ui.canvas(), x, r1.y + 19, hdr, w, hcol);
 
-                let card = ui.take(76);
-                let cbox = Rect::new(x, card.y + 4, w, card.h - 8);
+                // Main NFC status / tag card (78 px)
+                let card = ui.take(78);
+                let cbox = Rect::new(x, card.y + 3, w, card.h - 6);
                 ui.canvas().round_rect(cbox, 6, t.c.surface);
 
-                if let Some(tag) = &self.tel.last_tag {
-                    t.f.small.draw(ui.canvas(), cbox.x + 8, cbox.y + 16, "UID", t.c.muted);
+                if self.tel.status == CapStatus::NfcEmulating {
+                    let uid = self.tel.emu_uid.as_deref().unwrap_or("--");
+                    t.f.small.draw(ui.canvas(), cbox.x + 8, cbox.y + 15, "EMULATING ISO14443A UID", t.c.tone(Tone::Ok));
+                    t.f.body_bold.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 34, uid, cbox.w - 16, t.c.accent);
+                    if let Some(es) = &self.tel.emu_status {
+                        let s1 = format!(
+                            "Reader field: {} · Active: {} · Reads: {}",
+                            if es.field_detected { "DETECTED" } else { "waiting" },
+                            if es.reader_active { "YES" } else { "no" },
+                            es.reads_served
+                        );
+                        t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 51, &s1, cbox.w - 16, t.c.fg);
+                    }
+                    t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 65, "Hold Cap antenna to reader · Enter/6=Stop", cbox.w - 16, t.c.muted);
+                } else if self.tel.status == CapStatus::NfcWriting {
+                    let op_lbl = self.tel.nfc_op_label.as_deref().unwrap_or("Write");
+                    t.f.body_bold.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 24, op_lbl, cbox.w - 16, t.c.tone(Tone::Warning));
+                    t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 44, "Hold target NFC tag close to the Cap…", cbox.w - 16, t.c.fg);
+                    t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 62, "Press Enter or chip 6 to cancel", cbox.w - 16, t.c.muted);
+                } else if let Some(tag) = &self.tel.last_tag {
+                    let dump_lbl = if !tag.dump_bytes.is_empty() {
+                        format!("UID · {} B dump ({} pg)", tag.dump_bytes.len(), tag.dump_bytes.len() / 4)
+                    } else {
+                        "UID".into()
+                    };
+                    t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 15, &dump_lbl, cbox.w - 16, t.c.muted);
                     t.f.body_bold.draw_elided(
                         ui.canvas(),
                         cbox.x + 8,
-                        cbox.y + 34,
+                        cbox.y + 33,
                         &tag.uid_hex,
                         cbox.w - 16,
                         t.c.accent,
                     );
-                    let meta = format!("ATQA {} · SAK {} · {} saved", tag.atqa, tag.sak, self.tel.nfc_count);
-                    t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 49, &meta, cbox.w - 16, t.c.muted);
+                    let meta = format!("ATQA {} · SAK {} · {} in vault", tag.atqa, tag.sak, self.tel.nfc_count);
+                    t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 48, &meta, cbox.w - 16, t.c.muted);
                     if !tag.ndef_text.is_empty() {
                         let nd = format!("NDEF: {}", tag.ndef_text);
-                        t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 62, &nd, cbox.w - 16, t.c.tone(Tone::Ok));
+                        t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 63, &nd, cbox.w - 16, t.c.tone(Tone::Ok));
+                    } else {
+                        t.f.small.draw_elided(ui.canvas(), cbox.x + 8, cbox.y + 63, "w=Write c=Copy u=Magic e=Emul x=Hex", cbox.w - 16, t.c.muted);
                     }
                 } else {
                     t.f.body.draw_elided(
                         ui.canvas(),
                         cbox.x + 10,
-                        cbox.y + 30,
+                        cbox.y + 26,
                         "Hold an NFC tag near the Cap",
                         cbox.w - 20,
                         t.c.muted,
                     );
-                    let sub = format!("Saved vault: {} tags", self.tel.nfc_count);
-                    t.f.small.draw(ui.canvas(), cbox.x + 10, cbox.y + 50, &sub, t.c.accent);
+                    let sub = format!("Vault: {} saved tags · 7=Vault", self.tel.nfc_count);
+                    t.f.small.draw(ui.canvas(), cbox.x + 10, cbox.y + 46, &sub, t.c.accent);
+                    t.f.small.draw_elided(ui.canvas(), cbox.x + 10, cbox.y + 62, "w=Write URL · t=Text · d=Erase", cbox.w - 20, t.c.muted);
                 }
 
+                // Footer status / last op feedback (20 px)
                 let foot = ui.take(20);
                 let scol = if self.tel.status == CapStatus::NoCap {
                     t.c.tone(Tone::Critical)
+                } else if let Some(res) = &self.tel.nfc_op_result {
+                    if res.ok {
+                        t.c.tone(Tone::Ok)
+                    } else {
+                        t.c.tone(Tone::Warning)
+                    }
                 } else {
                     t.c.muted
                 };
@@ -739,17 +967,19 @@ impl Page for SubLogPage {
     }
 }
 
-/// Page 3: Saved NFC Tag Vault.
+/// Page 3: Saved NFC Tag Vault (with quick actions into Emulate / Copy / Clone / Hex).
 struct NfcVaultPage {
     store: Arc<Mutex<CapStore>>,
+    pending: Arc<Mutex<Option<Pending>>>,
     list: List,
     items: Vec<SavedNfcTag>,
 }
 
 impl NfcVaultPage {
-    fn new(store: Arc<Mutex<CapStore>>) -> Self {
+    fn new(store: Arc<Mutex<CapStore>>, pending: Arc<Mutex<Option<Pending>>>) -> Self {
         let mut this = Self {
             store,
+            pending,
             list: List::new(),
             items: Vec::new(),
         };
@@ -772,6 +1002,12 @@ impl Page for NfcVaultPage {
     fn bars(&self) -> Bars {
         Bars::top()
             .chip(
+                5,
+                Chip::new("nfc", "Emul")
+                    .runs(DET_EMUL)
+                    .disabled(self.items.is_empty()),
+            )
+            .chip(
                 6,
                 Chip::new("pencil", "Label")
                     .runs(NFC_RENAME)
@@ -789,12 +1025,42 @@ impl Page for NfcVaultPage {
 
     fn commands(&self, c: &mut Commands) {
         c.group("NFC Tag");
+        c.add(Command::action(DET_EMUL, "Emulate selected tag").keys("e").enabled(!self.items.is_empty()));
         c.add(Command::action(NFC_RENAME, "Label tag").keys("r").opens().enabled(!self.items.is_empty()));
         c.add(Command::action(NFC_DELETE, "Delete tag").confirm().enabled(!self.items.is_empty()));
     }
 
+    fn uncovered(&mut self, cx: &mut Cx) {
+        self.reload();
+        // If NfcDetailPage queued an NFC operation (Emulate/Copy/Clone), pop straight back to main!
+        let has_nfc_pending = self
+            .pending
+            .lock()
+            .ok()
+            .is_some_and(|g| matches!(*g, Some(Pending::NfcOp(_, _)) | Some(Pending::NfcEmulate(_))));
+        if has_nfc_pending {
+            cx.back();
+        }
+    }
+
     fn command(&mut self, id: u32, _: Step, cx: &mut Cx) {
         match id {
+            DET_EMUL => {
+                if let Some(t) = self.items.get(self.list.selected()).cloned() {
+                    let prof = EmulateProfile {
+                        uid_hex: t.uid_hex.clone(),
+                        tag_type: t.tag_type.clone(),
+                        atqa: t.atqa.clone(),
+                        sak: t.sak.clone(),
+                        ndef_text: t.ndef_text.clone(),
+                        dump_bytes: t.dump_bytes(),
+                    };
+                    if let Ok(mut p) = self.pending.lock() {
+                        *p = Some(Pending::NfcEmulate(prof));
+                    }
+                    cx.back();
+                }
+            }
             NFC_RENAME => {
                 if let Some(t) = self.items.get(self.list.selected()) {
                     let d = Dialog::text("Tag label", "e.g. Office badge")
@@ -832,7 +1098,10 @@ impl Page for NfcVaultPage {
         if let Some(Action::Open(idx)) = self.list.key(key)
             && let Some(t) = self.items.get(idx).cloned()
         {
-            cx.push(NfcDetailPage { tag: t });
+            cx.push(NfcDetailPage {
+                tag: t,
+                pending: Arc::clone(&self.pending),
+            });
         }
     }
 
@@ -861,7 +1130,14 @@ impl Page for NfcVaultPage {
         let vals: Vec<String> = self
             .items
             .iter()
-            .map(|t| format!("{} · {}x", t.tag_type, t.seen_count))
+            .map(|t| {
+                let dlen = t.dump_hex.len() / 2;
+                if dlen > 0 {
+                    format!("{} · {}B", t.tag_type, dlen)
+                } else {
+                    format!("{} · {}x", t.tag_type, t.seen_count)
+                }
+            })
             .collect();
         let rows: Vec<Row<'_>> = labels
             .iter()
@@ -1029,7 +1305,6 @@ impl Page for BurstDetailPage {
         let t = *ui.theme();
         let (x, w) = ui.column();
 
-        // Decoded summary row
         let r1 = ui.take(24);
         let head = format!(
             "{} MHz · {:.0} dBm",
@@ -1046,7 +1321,6 @@ impl Page for BurstDetailPage {
         };
         t.f.small_bold.draw_elided(ui.canvas(), x, r2.y + 12, &det, w, t.c.tone(Tone::Ok));
 
-        // Visual OOK digital pulse waveform box (48 px)
         let r3 = ui.take(48);
         let box_r = Rect::new(x, r3.y + 4, w, r3.h - 8);
         ui.canvas().round_rect(box_r, 4, t.c.surface);
@@ -1069,7 +1343,6 @@ impl Page for BurstDetailPage {
             prev_high = is_hi;
         }
 
-        // Timing metrics footer
         let r4 = ui.take(24);
         let timing = format!(
             "Pulses: {} · Short: {}us · Long: {}us",
@@ -1079,14 +1352,83 @@ impl Page for BurstDetailPage {
     }
 }
 
-/// Page 6: Saved NFC Tag Detail Screen.
+/// Page 6: Saved NFC Tag Detail & Suite Actions (Emulate / Copy / Magic Clone / Hex Dump).
 struct NfcDetailPage {
     tag: SavedNfcTag,
+    pending: Arc<Mutex<Option<Pending>>>,
 }
 
 impl Page for NfcDetailPage {
     fn title(&self) -> &str {
         "NFC Tag"
+    }
+
+    fn bars(&self) -> Bars {
+        let has_dump = !self.tag.dump_hex.is_empty();
+        Bars::top()
+            .chip(5, Chip::new("nfc", "Emul").runs(DET_EMUL))
+            .chip(6, Chip::new("copy", "Copy").runs(DET_COPY).disabled(!has_dump))
+            .chip(7, Chip::new("code", "Hex").runs(DET_HEX).disabled(!has_dump))
+    }
+
+    fn commands(&self, c: &mut Commands) {
+        let has_dump = !self.tag.dump_hex.is_empty();
+        c.group("Tag Operations");
+        c.add(Command::action(DET_EMUL, "Emulate card (UID + NDEF)").keys("e"));
+        c.add(Command::action(DET_COPY, "Copy data to target NTAG").keys("c").enabled(has_dump));
+        c.add(Command::action(DET_CLONE, "Clone UID (Magic Gen1A/Gen2)").keys("u"));
+        c.add(Command::action(DET_HEX, "View Hex & ASCII dump").keys("x").opens().enabled(has_dump));
+    }
+
+    fn command(&mut self, id: u32, _: Step, cx: &mut Cx) {
+        let dump = self.tag.dump_bytes();
+        match id {
+            DET_EMUL => {
+                let prof = EmulateProfile {
+                    uid_hex: self.tag.uid_hex.clone(),
+                    tag_type: self.tag.tag_type.clone(),
+                    atqa: self.tag.atqa.clone(),
+                    sak: self.tag.sak.clone(),
+                    ndef_text: self.tag.ndef_text.clone(),
+                    dump_bytes: dump,
+                };
+                if let Ok(mut p) = self.pending.lock() {
+                    *p = Some(Pending::NfcEmulate(prof));
+                }
+                cx.back();
+            }
+            DET_COPY => {
+                let op = NfcOpRequest::CopyDump {
+                    source_uid: self.tag.uid_hex.clone(),
+                    source_type: self.tag.tag_type.clone(),
+                    dump_bytes: dump,
+                };
+                if let Ok(mut p) = self.pending.lock() {
+                    *p = Some(Pending::NfcOp(op, format!("Copy {}", self.tag.uid_hex)));
+                }
+                cx.back();
+            }
+            DET_CLONE => {
+                let op = NfcOpRequest::CloneMagic {
+                    uid_hex: self.tag.uid_hex.clone(),
+                    atqa: self.tag.atqa.clone(),
+                    sak: self.tag.sak.clone(),
+                    dump_bytes: dump,
+                };
+                if let Ok(mut p) = self.pending.lock() {
+                    *p = Some(Pending::NfcOp(op, format!("Magic Clone {}", self.tag.uid_hex)));
+                }
+                cx.back();
+            }
+            DET_HEX => {
+                cx.push(NfcHexPage::new(
+                    self.tag.uid_hex.clone(),
+                    self.tag.tag_type.clone(),
+                    dump,
+                ));
+            }
+            _ => {}
+        }
     }
 
     fn draw(&self, ui: &mut Ui) {
@@ -1099,7 +1441,11 @@ impl Page for NfcDetailPage {
         ui.readout("UID", &self.tag.uid_hex);
         ui.readout("Chip", &self.tag.tag_type);
         ui.readout("ATQA / SAK", &format!("{} / {}", self.tag.atqa, self.tag.sak));
-        ui.readout("Seen", &format!("{}x", self.tag.seen_count));
+        let dbytes = self.tag.dump_hex.len() / 2;
+        ui.readout(
+            "Dump / Seen",
+            &format!("{} B ({} pg) · {}x", dbytes, dbytes / 4, self.tag.seen_count),
+        );
         if !self.tag.ndef_text.is_empty() {
             ui.section("NDEF / ATS");
             ui.text(&self.tag.ndef_text);
@@ -1107,7 +1453,104 @@ impl Page for NfcDetailPage {
     }
 }
 
+/// Page 7: Scrollable NFC Hex & ASCII Page Dump Viewer (`x` key).
+struct NfcHexPage {
+    uid_hex: String,
+    dump: Vec<u8>,
+    scroll_page: usize,
+    ctx: String,
+}
+
+impl NfcHexPage {
+    fn new(uid_hex: String, tag_type: String, dump: Vec<u8>) -> Self {
+        let pages = (dump.len() + 3) / 4;
+        let ctx = format!("{tag_type} · {pages} pg");
+        Self {
+            uid_hex,
+            dump,
+            scroll_page: 0,
+            ctx,
+        }
+    }
+}
+
+impl Page for NfcHexPage {
+    fn title(&self) -> &str {
+        "Hex Dump"
+    }
+
+    fn context(&self) -> Option<&str> {
+        Some(&self.ctx)
+    }
+
+    fn key(&mut self, key: Key, cx: &mut Cx) {
+        let total_pages = (self.dump.len() + 3) / 4;
+        let max_scroll = total_pages.saturating_sub(7);
+        match key {
+            Key::Up => {
+                self.scroll_page = self.scroll_page.saturating_sub(1);
+                cx.redraw();
+            }
+            Key::Down => {
+                self.scroll_page = (self.scroll_page + 1).min(max_scroll);
+                cx.redraw();
+            }
+            Key::Left => {
+                self.scroll_page = self.scroll_page.saturating_sub(7);
+                cx.redraw();
+            }
+            Key::Right => {
+                self.scroll_page = (self.scroll_page + 7).min(max_scroll);
+                cx.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui) {
+        let t = *ui.theme();
+        let (x, w) = ui.column();
+
+        let hdr = ui.take(16);
+        let hline = format!("{}  ({} B · Up/Dn scroll)", self.uid_hex, self.dump.len());
+        t.f.small.draw_elided(ui.canvas(), x, hdr.y + 11, &hline, w, t.c.muted);
+
+        let total_pages = (self.dump.len() + 3) / 4;
+        for row in 0..7 {
+            let p = self.scroll_page + row;
+            if p >= total_pages {
+                break;
+            }
+            let r = ui.take(15);
+            let off = p * 4;
+            let mut hex_s = String::with_capacity(14);
+            let mut asc_s = String::with_capacity(4);
+            for i in 0..4 {
+                if let Some(&b) = self.dump.get(off + i) {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex_s, "{b:02X} ");
+                    asc_s.push(if b.is_ascii_graphic() || b == b' ' {
+                        b as char
+                    } else {
+                        '.'
+                    });
+                } else {
+                    hex_s.push_str("   ");
+                    asc_s.push(' ');
+                }
+            }
+            let line = format!("P{p:02X}  {hex_s} |{asc_s}|");
+            let col = if p < 4 {
+                t.c.accent
+            } else {
+                t.c.fg
+            };
+            t.f.small.draw_elided(ui.canvas(), x, r.y + 11, &line, w, col);
+        }
+    }
+}
+
 fn main() {
     let sim_mode = std::env::args().any(|a| a == "--sim");
-    gh0st_app::run(CapSeekPage::new(sim_mode));
+    gh0st_app::run(RfNfcSeekPage::new(sim_mode));
 }

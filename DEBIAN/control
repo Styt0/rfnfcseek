@@ -1,12 +1,15 @@
-Package: capseek
-Version: 0.2.0
+Package: rfnfcseek
+Version: 0.3.0
 Architecture: arm64
 Maintainer: styto <styto@duck.com>
 Section: APPLaunch
 Priority: optional
-Homepage: https://github.com/Styt0/capseek
-Description: Sub-GHz (CC1101) & NFC (ST25R3916) Cap Monitor for Cardputer Zero
- Native Gh0st OS SDK v1 monitor for the M5Stack CC1101 + ST25R3916 Cap.
- Sweeps 433/868/315/915 ISM & PMR446 bands with live RSSI spectrum,
- OOK/FSK burst capture, persistent location Zones, and 13.56 MHz NFC
- UID/NDEF inspection & tag vault. Powers down Cap chips when paused.
+Homepage: https://github.com/Styt0/rfnfcseek
+Replaces: capseek
+Conflicts: capseek
+Description: Sub-GHz (CC1101) & Full NFC Suite (ST25R3916) for Cardputer Zero
+ Native Gh0st OS SDK v1 RF + NFC tool for the M5Stack CC1101 + ST25R3916 Cap.
+ Sweeps 433/868/315/915 ISM & PMR446 bands with live RSSI spectrum, OOK/FSK
+ burst capture (EV1527 & Nexus Weather decoding, waveform inspector) and Zones,
+ plus a full 13.56 MHz NFC suite: deep NTAG/Ultralight read & hex dump, NDEF
+ write, tag copy, Magic Gen1A/Gen2 UID clone, and ST25R3916 card emulation.

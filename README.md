@@ -1,37 +1,30 @@
-# CapSeek
+# RfNfcSeek
 
-**Ultra-low-power Sub-GHz (CC1101) & NFC (ST25R3916) monitor for the M5Stack Cardputer Zero Cap (Gh0st OS & stock firmware).**
-
-Built in pure Rust on Gh0st OS SDK v1 (`gh0st-app`) using direct Linux `spidev` ioctls (no external dependencies, no root required).
+Native **Gh0st OS SDK v1** Sub-GHz (CC1101) Monitor & **Full NFC Suite** (ST25R3916) for the **M5Stack Cardputer Zero RF+NFC Cap**.
 
 ## Features
 
-- **Sub-GHz Monitor (CC1101 on `/dev/spidev0.1`):**
-  - Fast 64-bin RSSI sweeps across **433 ISM**, **868 ISM**, **PMR446**, **315 ISM**, and **915 ISM**.
-  - **OOK/ASK** & **2-FSK** raw burst capture with pulse-transition analysis and protocol hints (`OOK-24b/EV1527`, `Weather/OOK`, `868 FSK/Sensor`, etc.).
-  - Persistent location **Zones** (`~/.local/share/capseek/zones/*.tsv`) with per-band signal logs and skip support.
-- **NFC Inspector (ST25R3916 on `/dev/spidev0.2`):**
-  - ISO14443A 4-byte & 7-byte UID reading, ATQA/SAK tag classification (`NTAG / Ultralight`, `MIFARE Classic`, `DESFire`, `ISO14443-4`).
-  - Automatic Type-2 **NDEF URI & Text** decoding.
-  - Persistent **NFC Tag Vault** (`~/.local/share/capseek/nfc_tags.tsv`) with custom labels.
-- **Ultra-Low-Power Active-Only Lifecycle:**
-  - Automatically puts CC1101 into `SPWD` power-down (<1 µA) and turns off the ST25R3916 RF field whenever paused or in background.
+### Sub-GHz Monitor (CC1101 — `/dev/spidev0.1`)
+- Fast 64-bin RSSI spectrum sweep across **433 ISM**, **868 EU**, **315 ISM**, **915 US**, and **PMR446**
+- OOK/FSK burst capture with pure-Rust **EV1527** remote & **Nexus Weather** sensor decoders
+- On-device **Burst Inspector** digital pulse waveform viewer (`i`)
+- Persistent location **Zones** (`~/.local/share/rfnfcseek/zones/*.tsv`) with waveform & pulse-timing logging for PC visualization
 
-> **NFC note:** On Cardputer Zero, `/dev/spidev0.2` is exposed when the `spi0-spidev2-gpio22-overlay` overlay is loaded (e.g. `sudo dtoverlay spi0-spidev2-gpio22-overlay` or in `/boot/firmware/config.txt`). CC1101 on `/dev/spidev0.1` works out of the box.
+### Full NFC Suite (ST25R3916 — `/dev/spidev0.2`)
+- **Deep Read & Dump**: ISO14443A 4/7/10-byte UID, ATQA, SAK, NXP `GET_VERSION` (NTAG213/215/216, Ultralight EV1), ISO14443-4 `RATS`/ATS, full Type 2 page dump, and NDEF URI/Text/MIME decoding
+- **Write NDEF (`w` / `t`) & Erase (`d`)**: Write custom URLs or text records to NTAG/Ultralight tags with read-back verification, or cleanly format tags
+- **Copy Tag (`c`)**: Safely copy all user pages (`4..user_end`) from any dumped Vault tag to a writable NTAG/Ultralight without touching lock/config bytes
+- **Magic-Tag UID Clone (`u`)**: Clone UID + data onto Magic Gen1A (Chinese backdoor `0x40`/`0x43`) and Gen2 CUID / Magic NTAG cards with re-poll verification
+- **Hardware Card Emulation (`e`)**: ST25R3916 Passive Target ISO14443A emulation (`PT_MEM_LOAD_A`) — emulates UID + ATQA + SAK and answers Type 2 `READ`/`GET_VERSION` directly from the Tag Vault
+- **Hex & ASCII Dump Viewer (`x`)**: Scrollable page-by-page memory inspector right on the 320×170 screen
+- **Tag Vault (`7` / `n`)**: Persistent vault (`~/.local/share/rfnfcseek/nfc_tags.tsv`) storing full hex dumps, labels, NDEF, and seen counts
 
-## Controls
+### Battery-Saving Lifecycle
+- Active-only hardware lifecycle automatically enables `/sys/class/leds/ext_5v_out/brightness` when focused and powers down the Cap 5V rail when paused or exited.
 
-| Key | Action |
-|---|---|
-| `5` | Switch between **Sub-GHz** and **NFC** |
-| `6` | Toggle Monitor / NFC Polling |
-| `7` | Open Sub-GHz Signal Log / NFC Tag Vault |
-| `Left` / `Right` (`Z`/`C`) | Step Sub-GHz frequency (Hold mode) |
-| `Up` / `Down` (`F`/`X`) | Adjust burst threshold (+dB) |
-| `b` | Cycle ISM band (`433`, `868`, `PMR446`, `315`, `915`) |
-| `l` / `n` / `o` | Open Signal Log / NFC Vault / Zones |
-| `8` | Menu (Band, Modulation, Cap SPI / Demo Sim, Keep awake) |
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+## Build & Install
+```bash
+cargo build --release --target aarch64-unknown-linux-musl
+./build-deb.sh
+sudo apt install -y ./rfnfcseek_0.3.0_arm64.deb
+```

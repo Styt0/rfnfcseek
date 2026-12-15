@@ -1,12 +1,12 @@
 {
-  "package_name": "capseek",
-  "version": "0.2.0",
-  "app_name": "CapSeek",
-  "bin_name": "capseek",
-  "description": "Ultra-low-power Sub-GHz (CC1101) & NFC (ST25R3916) monitor with Zones and Tag Vault.",
+  "package_name": "rfnfcseek",
+  "version": "0.3.0",
+  "app_name": "RfNfcSeek",
+  "bin_name": "rfnfcseek",
+  "description": "Sub-GHz (CC1101) monitor & full NFC suite (ST25R3916: Read, Dump, Write, Copy, Magic Clone & Emulate).",
   "store": {
-    "summary": "Sub-GHz (CC1101) 433/868 Monitor & NFC (ST25R3916) Inspector",
-    "description": "CapSeek is a native Gh0st OS SDK v1 monitor for the M5Stack Cardputer Zero CC1101 + ST25R3916 Cap.\n\nFeatures:\n- CC1101 Sub-GHz Monitor (/dev/spidev0.1): fast RSSI spectrum across 433/868/315/915 ISM & PMR446, OOK/FSK burst capture & protocol hints, persistent location Zones.\n- ST25R3916 NFC Inspector (/dev/spidev0.2): ISO14443A 4-byte & 7-byte UID reading, NTAG/MIFARE classification, NDEF URI/Text decoding, and persistent Tag Vault.\n- Active-only lifecycle powers down both Cap chips (<1 uA) when paused.",
+    "summary": "Sub-GHz (CC1101) Monitor & Full NFC Suite (ST25R3916)",
+    "description": "RfNfcSeek is a native Gh0st OS SDK v1 RF & NFC suite for the M5Stack Cardputer Zero CC1101 + ST25R3916 Cap.\n\nFeatures:\n- CC1101 Sub-GHz Monitor (/dev/spidev0.1): fast RSSI spectrum across 433/868/315/915 ISM & PMR446, OOK/FSK burst capture with EV1527 & Nexus Weather decoding, waveform inspector, and persistent location Zones.\n- ST25R3916 Full NFC Suite (/dev/spidev0.2): ISO14443A 4/7/10-byte UID reading, NTAG GET_VERSION & RATS/ATS classification, full NTAG213/215/216 & Ultralight page dump, NDEF URI/Text writer, tag Copy, Magic Gen1A/Gen2 UID Clone, hardware ISO14443A Card Emulation, and persistent Tag Vault.\n- Active-only lifecycle automatically powers down the Cap 5V rail when paused to save battery.",
     "categories": ["Radio & Comms", "Hardware & IoT"],
     "screenshots": [
       "screenshots/subghz.png",
@@ -15,12 +15,12 @@
     ],
     "icon": "icon-store.png",
     "license": "MIT",
-    "source_repo": "https://github.com/Styt0/capseek",
+    "source_repo": "https://github.com/Styt0/rfnfcseek",
     "author": {
       "github": "Styt0",
       "display_name": "styto"
     },
-    "share_code": "CAP1",
+    "share_code": "RFN1",
     "permissions": {
       "camera": false,
       "microphone": false,
@@ -32,8 +32,8 @@
     },
     "locales": {
       "nl": {
-        "title": "CapSeek",
-        "summary": "Sub-GHz (CC1101) 433/868 Monitor & NFC (ST25R3916) Inspector"
+        "title": "RfNfcSeek",
+        "summary": "Sub-GHz (CC1101) Monitor & Volledige NFC Suite (ST25R3916)"
       }
     }
   }

@@ -1,8 +1,11 @@
-//! Background active-only worker driving both CC1101 Sub-GHz Monitor and ST25R3916 NFC Poller.
+//! Background active-only worker driving both CC1101 Sub-GHz Monitor and ST25R3916 Full NFC Suite.
 
 use crate::cc1101::{BurstCapture, SUB_BANDS, SubMod, SubRadio, open_sub_radio};
 use crate::spi::set_cap_power;
-use crate::st25r3916::{NfcReader, NfcTagRead, open_nfc_reader};
+use crate::st25r3916::{
+    EmulateProfile, EmulateStatus, NfcOpRequest, NfcOpResult, NfcReader, NfcTagRead,
+    open_nfc_reader,
+};
 use crate::store::CapStore;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -25,6 +28,8 @@ pub enum CapStatus {
     Holding,
     NfcPolling,
     TagFound,
+    NfcWriting,
+    NfcEmulating,
     NoCap,
     Paused,
 }
@@ -44,6 +49,10 @@ pub struct CapTelemetry {
     pub spectrum: [u8; SPECTRUM_BINS],
     pub last_burst: Option<BurstCapture>,
     pub last_tag: Option<NfcTagRead>,
+    pub nfc_op_label: Option<String>,
+    pub nfc_op_result: Option<NfcOpResult>,
+    pub emu_uid: Option<String>,
+    pub emu_status: Option<EmulateStatus>,
     pub chip_info: String,
     pub zone_name: String,
     pub learned_count: usize,
@@ -69,6 +78,10 @@ impl CapTelemetry {
             spectrum: [0; SPECTRUM_BINS],
             last_burst: None,
             last_tag: None,
+            nfc_op_label: None,
+            nfc_op_result: None,
+            emu_uid: None,
+            emu_status: None,
             chip_info: String::new(),
             zone_name: zone_name.to_string(),
             learned_count: 0,
@@ -99,8 +112,23 @@ pub enum CapCmd {
     TuneSub(u32),
     StepSub(i32),
     SetThreshold(i32),
+    NfcStartOp(NfcOpRequest, String),
+    NfcStartEmulate(EmulateProfile),
+    NfcCancelOp,
     Reconnect(bool),
     Stop,
+}
+
+enum NfcTask {
+    Poll,
+    PendingOp {
+        op: NfcOpRequest,
+        label: String,
+    },
+    Emulating {
+        profile: EmulateProfile,
+        started: bool,
+    },
 }
 
 pub struct CapEngine {
@@ -159,6 +187,7 @@ fn worker_main(
 ) {
     let mut sub: Option<Box<dyn SubRadio>> = None;
     let mut nfc: Option<Box<dyn NfcReader>> = None;
+    let mut nfc_task = NfcTask::Poll;
     let mut status;
     let mut chip_info = String::new();
     let mut status_line = String::from("Opening Cap SPI…");
@@ -167,6 +196,8 @@ fn worker_main(
     let mut spectrum = [0u8; SPECTRUM_BINS];
     let mut last_burst: Option<BurstCapture> = None;
     let mut last_tag: Option<NfcTagRead> = None;
+    let mut last_op_result: Option<NfcOpResult> = None;
+    let mut emu_status: Option<EmulateStatus> = None;
     let mut sweep_count = 0u32;
     let mut last_save = Instant::now();
     let mut needs_open = true;
@@ -175,12 +206,15 @@ fn worker_main(
     let publish = |shared: &Arc<Mutex<CapTelemetry>>,
                    store: &Arc<Mutex<CapStore>>,
                    cfg: &CapConfig,
+                   nfc_task: &NfcTask,
                    status: CapStatus,
                    rssi_dbm: f32,
                    noise_dbm: f32,
                    spectrum: &[u8; SPECTRUM_BINS],
                    last_burst: &Option<BurstCapture>,
                    last_tag: &Option<NfcTagRead>,
+                   last_op_result: &Option<NfcOpResult>,
+                   emu_status: &Option<EmulateStatus>,
                    chip_info: &str,
                    sweep_count: u32,
                    status_line: &str,
@@ -199,6 +233,11 @@ fn worker_main(
         } else {
             (String::new(), 0, 0)
         };
+        let (nfc_op_label, emu_uid) = match nfc_task {
+            NfcTask::PendingOp { label, .. } => (Some(label.clone()), None),
+            NfcTask::Emulating { profile, .. } => (None, Some(profile.uid_hex.clone())),
+            NfcTask::Poll => (None, None),
+        };
         if let Ok(mut g) = shared.lock() {
             g.seq = g.seq.wrapping_add(1);
             g.mode = cfg.mode;
@@ -213,6 +252,10 @@ fn worker_main(
             g.spectrum = *spectrum;
             g.last_burst = last_burst.clone();
             g.last_tag = last_tag.clone();
+            g.nfc_op_label = nfc_op_label;
+            g.nfc_op_result = last_op_result.clone();
+            g.emu_uid = emu_uid;
+            g.emu_status = emu_status.clone();
             g.chip_info = chip_info.to_string();
             g.zone_name = zone_name;
             g.learned_count = learned_count;
@@ -227,7 +270,6 @@ fn worker_main(
             match cmd {
                 CapCmd::SetMode(m) => {
                     if cfg.mode != m {
-                        // Power down previous radio cleanly before switching!
                         if let Some(r) = sub.as_mut() {
                             r.power_down();
                         }
@@ -236,6 +278,8 @@ fn worker_main(
                         }
                         sub = None;
                         nfc = None;
+                        nfc_task = NfcTask::Poll;
+                        emu_status = None;
                         cfg.mode = m;
                         needs_open = true;
                         spectrum.fill(0);
@@ -243,6 +287,13 @@ fn worker_main(
                 }
                 CapCmd::SetScanning(on) => {
                     cfg.scanning = on;
+                    if !on && !matches!(nfc_task, NfcTask::Poll) {
+                        if let Some(r) = nfc.as_mut() {
+                            r.field_off();
+                        }
+                        nfc_task = NfcTask::Poll;
+                        emu_status = None;
+                    }
                 }
                 CapCmd::SetBand(idx) => {
                     cfg.band_idx = idx.min(SUB_BANDS.len() - 1);
@@ -280,10 +331,57 @@ fn worker_main(
                 CapCmd::SetThreshold(db) => {
                     cfg.threshold_db = db.clamp(6, 36);
                 }
+                CapCmd::NfcStartOp(op, label) => {
+                    if cfg.mode != CapMode::Nfc {
+                        if let Some(r) = sub.as_mut() {
+                            r.power_down();
+                        }
+                        sub = None;
+                        cfg.mode = CapMode::Nfc;
+                        needs_open = true;
+                    }
+                    if let Some(r) = nfc.as_mut() {
+                        r.field_off();
+                    }
+                    cfg.scanning = true;
+                    emu_status = None;
+                    last_op_result = None;
+                    nfc_task = NfcTask::PendingOp { op, label };
+                }
+                CapCmd::NfcStartEmulate(profile) => {
+                    if cfg.mode != CapMode::Nfc {
+                        if let Some(r) = sub.as_mut() {
+                            r.power_down();
+                        }
+                        sub = None;
+                        cfg.mode = CapMode::Nfc;
+                        needs_open = true;
+                    }
+                    if let Some(r) = nfc.as_mut() {
+                        r.field_off();
+                    }
+                    cfg.scanning = true;
+                    last_op_result = None;
+                    emu_status = Some(EmulateStatus::default());
+                    nfc_task = NfcTask::Emulating {
+                        profile,
+                        started: false,
+                    };
+                }
+                CapCmd::NfcCancelOp => {
+                    if let Some(r) = nfc.as_mut() {
+                        r.field_off();
+                    }
+                    nfc_task = NfcTask::Poll;
+                    emu_status = None;
+                    status_line = "NFC operation cancelled".into();
+                }
                 CapCmd::Reconnect(demo) => {
                     cfg.demo = demo;
                     sub = None;
                     nfc = None;
+                    nfc_task = NfcTask::Poll;
+                    emu_status = None;
                     needs_open = true;
                 }
                 CapCmd::Stop => {
@@ -314,8 +412,9 @@ fn worker_main(
                         status = CapStatus::NoCap;
                         status_line = e.to_string();
                         publish(
-                            &shared, &store, &cfg, status, rssi_dbm, noise_dbm, &spectrum,
-                            &last_burst, &last_tag, &chip_info, sweep_count, &status_line, &mut last_save,
+                            &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                            &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                            &chip_info, sweep_count, &status_line, &mut last_save,
                         );
                         if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(500)) {
                             if matches!(cmd, CapCmd::Stop) {
@@ -343,8 +442,9 @@ fn worker_main(
                         status = CapStatus::NoCap;
                         status_line = e.to_string();
                         publish(
-                            &shared, &store, &cfg, status, rssi_dbm, noise_dbm, &spectrum,
-                            &last_burst, &last_tag, &chip_info, sweep_count, &status_line, &mut last_save,
+                            &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                            &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                            &chip_info, sweep_count, &status_line, &mut last_save,
                         );
                         if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(500)) {
                             if matches!(cmd, CapCmd::Stop) {
@@ -372,10 +472,8 @@ fn worker_main(
                 };
                 let band = &SUB_BANDS[cfg.band_idx];
                 if cfg.scanning {
-                    // Fast 64-bin RSSI sweep across the active Sub-GHz ISM band (~80 ms)!
                     let span = band.end_hz.saturating_sub(band.start_hz).max(1);
                     let mut vals = [-110.0f32; SPECTRUM_BINS];
-                    let mut best_bin = 0usize;
                     let mut best_rssi = -130.0f32;
                     let mut best_freq = band.default_hz;
 
@@ -384,7 +482,8 @@ fn worker_main(
                         if i % 8 == 0 && rx.try_recv().is_ok() {
                             break;
                         }
-                        let f = band.start_hz + ((span as u64 * i as u64) / (SPECTRUM_BINS as u64 - 1)) as u32;
+                        let f = band.start_hz
+                            + ((span as u64 * i as u64) / (SPECTRUM_BINS as u64 - 1)) as u32;
                         if radio.set_freq(f).is_err() {
                             failed = true;
                             break;
@@ -393,7 +492,6 @@ fn worker_main(
                         vals[i] = dbm;
                         if dbm > best_rssi {
                             best_rssi = dbm;
-                            best_bin = i;
                             best_freq = f;
                         }
                     }
@@ -403,7 +501,6 @@ fn worker_main(
                         continue;
                     }
 
-                    // Median noise floor across the 64 bins.
                     let mut sorted = vals;
                     sorted.sort_unstable_by(|a, b| a.total_cmp(b));
                     let floor = sorted[SPECTRUM_BINS / 2];
@@ -435,7 +532,6 @@ fn worker_main(
                             );
                             last_burst = Some(burst);
                         }
-                        let _ = best_bin;
                     } else {
                         status = CapStatus::Scanning;
                         status_line = format!(
@@ -444,7 +540,6 @@ fn worker_main(
                         );
                     }
                 } else {
-                    // Holding on a single Sub-GHz frequency.
                     if radio.set_freq(cfg.freq_hz).is_err() {
                         sub = None;
                         needs_open = true;
@@ -452,7 +547,6 @@ fn worker_main(
                     }
                     let dbm = radio.read_rssi_dbm().unwrap_or(-110.0);
                     rssi_dbm = dbm;
-                    // Shift spectrum left like a mini time-series RSSI scope when holding!
                     spectrum.copy_within(1..SPECTRUM_BINS, 0);
                     let norm = ((dbm - (noise_dbm - 2.0)) / 50.0).clamp(0.0, 1.0);
                     spectrum[SPECTRUM_BINS - 1] = (norm * 100.0) as u8;
@@ -463,10 +557,8 @@ fn worker_main(
                             if let Ok(mut st) = store.lock() {
                                 st.active_zone.record_burst(band.id, &burst);
                             }
-                            status_line = format!(
-                                "Burst: {} · {}",
-                                burst.proto_hint, burst.hex_sig
-                            );
+                            status_line =
+                                format!("Burst: {} · {}", burst.proto_hint, burst.hex_sig);
                             last_burst = Some(burst);
                         }
                     } else {
@@ -477,8 +569,9 @@ fn worker_main(
                 }
 
                 publish(
-                    &shared, &store, &cfg, status, rssi_dbm, noise_dbm, &spectrum,
-                    &last_burst, &last_tag, &chip_info, sweep_count, &status_line, &mut last_save,
+                    &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm, &spectrum,
+                    &last_burst, &last_tag, &last_op_result, &emu_status, &chip_info, sweep_count,
+                    &status_line, &mut last_save,
                 );
             }
             CapMode::Nfc => {
@@ -486,45 +579,140 @@ fn worker_main(
                     needs_open = true;
                     continue;
                 };
-                if cfg.scanning {
-                    match reader.poll_tag() {
-                        Ok(Some(tag)) => {
-                            let is_new = store
-                                .lock()
-                                .map(|mut s| s.record_nfc_tag(&tag))
-                                .unwrap_or(false);
-                            status = CapStatus::TagFound;
-                            status_line = if is_new {
-                                format!("NEW {} saved!", tag.tag_type)
-                            } else {
-                                format!("Read {} (saved)", tag.tag_type)
-                            };
-                            last_tag = Some(tag);
+
+                match &mut nfc_task {
+                    NfcTask::PendingOp { op, label } => {
+                        let lbl = label.clone();
+                        match reader.execute_op(op) {
+                            Ok(Some(res)) => {
+                                if let Some(ref tag) = res.tag {
+                                    if let Ok(mut st) = store.lock() {
+                                        st.record_nfc_tag(tag);
+                                    }
+                                    last_tag = Some(tag.clone());
+                                }
+                                status = if res.ok {
+                                    CapStatus::TagFound
+                                } else {
+                                    CapStatus::Holding
+                                };
+                                status_line = res.message.clone();
+                                last_op_result = Some(res);
+                                nfc_task = NfcTask::Poll;
+                            }
+                            Ok(None) => {
+                                status = CapStatus::NfcWriting;
+                                status_line = format!("{lbl} — hold target tag… (Esc=Cancel)");
+                            }
+                            Err(e) => {
+                                status = CapStatus::NoCap;
+                                status_line = format!("NFC op error: {e}");
+                                nfc_task = NfcTask::Poll;
+                                nfc = None;
+                            }
                         }
-                        Ok(None) => {
-                            status = CapStatus::NfcPolling;
-                            status_line = format!("Polling 13.56 MHz… ({chip_info})");
+                        publish(
+                            &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                            &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                            &chip_info, sweep_count, &status_line, &mut last_save,
+                        );
+                        thread::sleep(Duration::from_millis(160));
+                    }
+                    NfcTask::Emulating { profile, started } => {
+                        if !*started {
+                            match reader.start_emulation(profile) {
+                                Ok(()) => {
+                                    *started = true;
+                                    status = CapStatus::NfcEmulating;
+                                    status_line =
+                                        format!("Emulating {} · hold to reader", profile.uid_hex);
+                                }
+                                Err(e) => {
+                                    status = CapStatus::NoCap;
+                                    status_line = format!("Emulate failed: {e}");
+                                    nfc_task = NfcTask::Poll;
+                                    emu_status = None;
+                                }
+                            }
+                        } else {
+                            match reader.step_emulation(profile) {
+                                Ok(es) => {
+                                    status = CapStatus::NfcEmulating;
+                                    status_line = format!(
+                                        "EMUL {} · Field:{} · Reads:{}",
+                                        profile.uid_hex,
+                                        if es.field_detected { "ON" } else { "wait" },
+                                        es.reads_served
+                                    );
+                                    emu_status = Some(es);
+                                }
+                                Err(e) => {
+                                    status = CapStatus::NoCap;
+                                    status_line = format!("Emulate error: {e}");
+                                    nfc_task = NfcTask::Poll;
+                                    emu_status = None;
+                                    nfc = None;
+                                }
+                            }
                         }
-                        Err(e) => {
-                            nfc = None;
-                            status = CapStatus::NoCap;
-                            status_line = format!("NFC error: {e}");
+                        publish(
+                            &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                            &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                            &chip_info, sweep_count, &status_line, &mut last_save,
+                        );
+                        thread::sleep(Duration::from_millis(35));
+                    }
+                    NfcTask::Poll => {
+                        if cfg.scanning {
+                            match reader.poll_tag() {
+                                Ok(Some(tag)) => {
+                                    let is_new = store
+                                        .lock()
+                                        .map(|mut s| s.record_nfc_tag(&tag))
+                                        .unwrap_or(false);
+                                    status = CapStatus::TagFound;
+                                    let dump_info = if !tag.dump_bytes.is_empty() {
+                                        format!(" ({} B)", tag.dump_bytes.len())
+                                    } else {
+                                        String::new()
+                                    };
+                                    status_line = if is_new {
+                                        format!("NEW {}{dump_info} saved!", tag.tag_type)
+                                    } else {
+                                        format!("Read {}{dump_info}", tag.tag_type)
+                                    };
+                                    last_tag = Some(tag);
+                                }
+                                Ok(None) => {
+                                    status = CapStatus::NfcPolling;
+                                    status_line = format!(
+                                        "Poll 13.56 MHz · w=Write c=Copy e=Emul"
+                                    );
+                                }
+                                Err(e) => {
+                                    nfc = None;
+                                    status = CapStatus::NoCap;
+                                    status_line = format!("NFC error: {e}");
+                                }
+                            }
+                            publish(
+                                &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                                &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                                &chip_info, sweep_count, &status_line, &mut last_save,
+                            );
+                            thread::sleep(Duration::from_millis(180));
+                        } else {
+                            reader.field_off();
+                            status = CapStatus::Holding;
+                            status_line = "NFC paused · press 6 to poll".into();
+                            publish(
+                                &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                                &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                                &chip_info, sweep_count, &status_line, &mut last_save,
+                            );
+                            thread::sleep(Duration::from_millis(200));
                         }
                     }
-                    publish(
-                        &shared, &store, &cfg, status, rssi_dbm, noise_dbm, &spectrum,
-                        &last_burst, &last_tag, &chip_info, sweep_count, &status_line, &mut last_save,
-                    );
-                    thread::sleep(Duration::from_millis(180));
-                } else {
-                    reader.field_off();
-                    status = CapStatus::Holding;
-                    status_line = "NFC paused · press 6 to poll".into();
-                    publish(
-                        &shared, &store, &cfg, status, rssi_dbm, noise_dbm, &spectrum,
-                        &last_burst, &last_tag, &chip_info, sweep_count, &status_line, &mut last_save,
-                    );
-                    thread::sleep(Duration::from_millis(200));
                 }
             }
         }
@@ -545,7 +733,8 @@ fn worker_main(
     status = CapStatus::Paused;
     status_line = "Paused (Cap powered down)".into();
     publish(
-        &shared, &store, &cfg, status, rssi_dbm, noise_dbm, &spectrum,
-        &last_burst, &last_tag, &chip_info, sweep_count, &status_line, &mut last_save,
+        &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm, &spectrum, &last_burst,
+        &last_tag, &last_op_result, &emu_status, &chip_info, sweep_count, &status_line,
+        &mut last_save,
     );
 }

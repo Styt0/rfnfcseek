@@ -1,4 +1,4 @@
-//! Persistent Zone storage for Sub-GHz learned bursts + Saved NFC Tag vault.
+//! Persistent Zone storage for Sub-GHz learned bursts + Saved NFC Tag Vault (with full hex dumps).
 
 use crate::cc1101::BurstCapture;
 use crate::st25r3916::NfcTagRead;
@@ -19,6 +19,11 @@ pub struct SubSignalEntry {
     pub hex_sig: String,
     pub skipped: bool,
     pub label: String,
+    /// Packed 128-bit OOK waveform (32 hex chars) + pulse timing metadata for PC visualization.
+    pub waveform_hex: String,
+    pub pulses: u32,
+    pub short_us: u32,
+    pub long_us: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +56,7 @@ impl SubZone {
         // Quantize to 25 kHz bins so slight XTAL drift stays on the same signal entry.
         let qfreq = ((burst.freq_hz + 12_500) / 25_000) * 25_000;
         let key = (band_id.to_string(), qfreq);
+        let wf_hex = pack_waveform_hex(&burst.waveform);
         let entry = self.signals.entry(key).or_insert_with(|| SubSignalEntry {
             band_id: band_id.to_string(),
             freq_hz: burst.freq_hz,
@@ -62,6 +68,10 @@ impl SubZone {
             hex_sig: burst.hex_sig.clone(),
             skipped: false,
             label: String::new(),
+            waveform_hex: wf_hex.clone(),
+            pulses: burst.pulses,
+            short_us: burst.short_us,
+            long_us: burst.long_us,
         });
         if entry.hits == 0 || now.saturating_sub(entry.last_seen) >= 2 {
             entry.hits = entry.hits.saturating_add(1);
@@ -73,6 +83,10 @@ impl SubZone {
         entry.proto_hint = burst.proto_hint.clone();
         entry.detail = burst.detail.clone();
         entry.hex_sig = burst.hex_sig.clone();
+        entry.waveform_hex = wf_hex;
+        entry.pulses = burst.pulses;
+        entry.short_us = burst.short_us;
+        entry.long_us = burst.long_us;
         self.dirty = true;
     }
 
@@ -124,6 +138,14 @@ pub struct SavedNfcTag {
     pub label: String,
     pub seen_count: u32,
     pub last_seen: u64,
+    /// Full raw memory dump serialized as uppercase hex (e.g. Type 2 pages 0..N).
+    pub dump_hex: String,
+}
+
+impl SavedNfcTag {
+    pub fn dump_bytes(&self) -> Vec<u8> {
+        decode_hex(&self.dump_hex)
+    }
 }
 
 pub struct CapStore {
@@ -137,8 +159,12 @@ pub struct CapStore {
 impl CapStore {
     pub fn open(data_dir: &Path, zone_id: &str) -> Self {
         let zones_dir = data_dir.join("zones");
-        let _ = fs::create_dir_all(&zones_dir);
         let nfc_path = data_dir.join("nfc_tags.tsv");
+        let _ = fs::create_dir_all(&zones_dir);
+
+        // One-time migration from legacy `capseek` data folder if present and current is empty.
+        Self::migrate_legacy_capseek(data_dir, &zones_dir, &nfc_path);
+
         let active_zone = Self::load_zone_file(&zones_dir, zone_id).unwrap_or_else(|| {
             let z = SubZone::new(zone_id.to_string(), "Home".to_string());
             let _ = Self::save_zone_file(&zones_dir, &z);
@@ -152,6 +178,38 @@ impl CapStore {
             active_zone,
             zones,
             nfc_tags,
+        }
+    }
+
+    fn migrate_legacy_capseek(data_dir: &Path, zones_dir: &Path, nfc_path: &Path) {
+        let Some(parent) = data_dir.parent() else {
+            return;
+        };
+        let legacy = parent.join("capseek");
+        if !legacy.exists() || legacy == data_dir {
+            return;
+        }
+        if !nfc_path.exists() {
+            let old_nfc = legacy.join("nfc_tags.tsv");
+            if old_nfc.exists() {
+                let _ = fs::copy(&old_nfc, nfc_path);
+            }
+        }
+        let has_zones = fs::read_dir(zones_dir)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(false);
+        if !has_zones {
+            let old_zones = legacy.join("zones");
+            if let Ok(rd) = fs::read_dir(&old_zones) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("tsv")
+                        && let Some(name) = p.file_name()
+                    {
+                        let _ = fs::copy(&p, zones_dir.join(name));
+                    }
+                }
+            }
         }
     }
 
@@ -215,13 +273,20 @@ impl CapStore {
 
     pub fn record_nfc_tag(&mut self, tag: &NfcTagRead) -> bool {
         let now = unix_now();
+        let dump_hex = encode_hex(&tag.dump_bytes);
         if let Some(existing) = self.nfc_tags.iter_mut().find(|t| t.uid_hex == tag.uid_hex) {
             if now.saturating_sub(existing.last_seen) >= 2 {
                 existing.seen_count = existing.seen_count.saturating_add(1);
             }
             existing.last_seen = now;
+            if !tag.tag_type.is_empty() {
+                existing.tag_type = tag.tag_type.clone();
+            }
             if !tag.ndef_text.is_empty() {
                 existing.ndef_text = tag.ndef_text.clone();
+            }
+            if !dump_hex.is_empty() {
+                existing.dump_hex = dump_hex;
             }
             let _ = self.save_nfc();
             return false;
@@ -237,6 +302,7 @@ impl CapStore {
                 label: String::new(),
                 seen_count: 1,
                 last_seen: now,
+                dump_hex,
             },
         );
         let _ = self.save_nfc();
@@ -256,10 +322,10 @@ impl CapStore {
     }
 
     fn save_nfc(&self) -> std::io::Result<()> {
-        let mut out = String::from("# uid\ttype\tatqa\tsak\tseen\tlast\tlabel\tndef\n");
+        let mut out = String::from("# uid\ttype\tatqa\tsak\tseen\tlast\tlabel\tndef\tdump_hex\n");
         for t in &self.nfc_tags {
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 san(&t.uid_hex),
                 san(&t.tag_type),
                 san(&t.atqa),
@@ -268,6 +334,7 @@ impl CapStore {
                 t.last_seen,
                 san(&t.label),
                 san(&t.ndef_text),
+                san(&t.dump_hex),
             ));
         }
         let tmp = self.nfc_path.with_extension("tmp");
@@ -298,6 +365,7 @@ impl CapStore {
                 last_seen: c[5].parse().unwrap_or(0),
                 label: c.get(6).copied().unwrap_or("").to_string(),
                 ndef_text: c.get(7).copied().unwrap_or("").to_string(),
+                dump_hex: c.get(8).copied().unwrap_or("").to_string(),
             });
         }
         out
@@ -363,6 +431,10 @@ impl CapStore {
                     skipped: c.get(7).copied().unwrap_or("0") == "1",
                     label: c.get(8).copied().unwrap_or("").to_string(),
                     detail: c.get(9).copied().unwrap_or("").to_string(),
+                    waveform_hex: c.get(10).copied().unwrap_or("").to_string(),
+                    pulses: c.get(11).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    short_us: c.get(12).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    long_us: c.get(13).and_then(|v| v.parse().ok()).unwrap_or(0),
                 },
             );
         }
@@ -379,7 +451,7 @@ impl CapStore {
         let mut out = format!("# name={}\n", san(&z.name));
         for e in z.signals.values() {
             out.push_str(&format!(
-                "{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 san(&e.band_id),
                 e.freq_hz,
                 e.hits,
@@ -390,6 +462,10 @@ impl CapStore {
                 if e.skipped { 1 } else { 0 },
                 san(&e.label),
                 san(&e.detail),
+                san(&e.waveform_hex),
+                e.pulses,
+                e.short_us,
+                e.long_us,
             ));
         }
         let target = dir.join(format!("{}.tsv", z.id));
@@ -397,6 +473,36 @@ impl CapStore {
         fs::write(&tmp, out)?;
         fs::rename(tmp, target)
     }
+}
+
+fn pack_waveform_hex(wf: &[u8]) -> String {
+    let mut bytes = [0u8; 16];
+    for (i, &b) in wf.iter().take(128).enumerate() {
+        if b != 0 {
+            bytes[i / 8] |= 1 << (7 - (i % 8));
+        }
+    }
+    encode_hex(&bytes)
+}
+
+pub fn encode_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02X}");
+    }
+    s
+}
+
+pub fn decode_hex(s: &str) -> Vec<u8> {
+    let clean: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len().saturating_sub(1)).step_by(2) {
+        if let Ok(v) = u8::from_str_radix(&clean[i..i + 2], 16) {
+            out.push(v);
+        }
+    }
+    out
 }
 
 fn san(s: &str) -> String {

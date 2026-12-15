@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RfNfcSeek
+Comment=Sub-GHz (CC1101) Monitor & Full NFC Suite (ST25R3916) for Cardputer Zero
+Exec=/usr/share/APPLaunch/bin/rfnfcseek
+Icon=share/images/rfnfcseek.png
+X-Gh0st-SDK=1
+X-Gh0st-Screen=any
+X-Gh0st-Permissions=
