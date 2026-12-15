@@ -49,6 +49,8 @@ const CMD_ANALYZER: u32 = 15;
 const CMD_CLEAR_PEAKS: u32 = 16;
 const CMD_TOGGLE_WFALL: u32 = 17;
 const CMD_TOGGLE_MAXHOLD: u32 = 18;
+const CMD_BASELINE: u32 = 19;
+const CMD_DELTA_VIEW: u32 = 28;
 
 const WFALL_ROWS: usize = 22;
 
@@ -129,6 +131,10 @@ struct RfNfcSeekPage {
     show_waterfall: bool,
     marker_bin: usize,
     waterfall: Vec<[u8; SPECTRUM_BINS]>,
+    baseline_dbm: Option<[f32; SPECTRUM_BINS]>,
+    baseline_accum: [f32; SPECTRUM_BINS],
+    baseline_left: u8,
+    delta_view: bool,
     last_sweep_seen: u32,
     use_demo: bool,
     keep_awake: bool,
@@ -170,6 +176,10 @@ impl RfNfcSeekPage {
             show_waterfall: true,
             marker_bin: SPECTRUM_BINS / 2,
             waterfall: Vec::with_capacity(WFALL_ROWS),
+            baseline_dbm: None,
+            baseline_accum: [0.0; SPECTRUM_BINS],
+            baseline_left: 0,
+            delta_view: false,
             last_sweep_seen: 0,
             use_demo: sim_mode,
             keep_awake: false,
@@ -405,6 +415,19 @@ impl Page for RfNfcSeekPage {
         c.add(Command::toggle(CMD_TOGGLE_WFALL, "Spectrum Waterfall", self.show_waterfall).keys("h"));
         c.add(Command::toggle(CMD_TOGGLE_MAXHOLD, "Max-Hold Trace", self.show_max_hold));
         c.add(Command::action(
+            CMD_BASELINE,
+            if self.baseline_dbm.is_some() {
+                "Clear Baseline"
+            } else {
+                "Capture Baseline (4x)"
+            },
+        ).keys("b"));
+        c.add(Command::toggle(
+            CMD_DELTA_VIEW,
+            "Delta Anomaly View (Live-Base)",
+            self.delta_view,
+        ).keys("v"));
+        c.add(Command::action(
             CMD_DEEP_CAPTURE,
             if self.tel.deep_active {
                 "Stop Deep Capture (.sub)"
@@ -538,10 +561,38 @@ impl Page for RfNfcSeekPage {
                     && snap.sweep_count != self.last_sweep_seen
                 {
                     self.last_sweep_seen = snap.sweep_count;
+                    if self.baseline_left > 0 {
+                        for i in 0..SPECTRUM_BINS {
+                            self.baseline_accum[i] += snap.spectrum_dbm[i];
+                        }
+                        self.baseline_left -= 1;
+                        if self.baseline_left == 0 {
+                            let mut base = [0.0f32; SPECTRUM_BINS];
+                            for i in 0..SPECTRUM_BINS {
+                                base[i] = self.baseline_accum[i] / 4.0;
+                            }
+                            self.baseline_dbm = Some(base);
+                            cx.toast("Baseline ready (v=Delta)");
+                        }
+                    }
+                    let row = if self.delta_view {
+                        if let Some(base) = self.baseline_dbm.as_ref() {
+                            let mut drow = [0u8; SPECTRUM_BINS];
+                            for i in 0..SPECTRUM_BINS {
+                                let d = (snap.spectrum_dbm[i] - base[i] - 1.5).max(0.0);
+                                drow[i] = ((d / 28.0) * 100.0).clamp(0.0, 100.0) as u8;
+                            }
+                            drow
+                        } else {
+                            snap.spectrum
+                        }
+                    } else {
+                        snap.spectrum
+                    };
                     if self.waterfall.len() >= WFALL_ROWS {
                         self.waterfall.pop();
                     }
-                    self.waterfall.insert(0, snap.spectrum);
+                    self.waterfall.insert(0, row);
                 }
                 self.tel = snap;
                 self.refresh_ctx();
@@ -718,6 +769,29 @@ impl Page for RfNfcSeekPage {
             CMD_TOGGLE_MAXHOLD => {
                 self.show_max_hold = !self.show_max_hold;
             }
+            CMD_BASELINE => {
+                if self.baseline_dbm.is_some() || self.baseline_left > 0 {
+                    self.baseline_dbm = None;
+                    self.baseline_left = 0;
+                    self.delta_view = false;
+                    cx.toast("Baseline cleared");
+                } else {
+                    self.baseline_accum = [0.0; SPECTRUM_BINS];
+                    self.baseline_left = 4;
+                    cx.toast("Capturing 4x baseline…");
+                }
+            }
+            CMD_DELTA_VIEW => {
+                if self.baseline_dbm.is_none() {
+                    self.baseline_dbm = Some(self.tel.spectrum_dbm);
+                    self.delta_view = true;
+                    self.waterfall.clear();
+                    cx.toast("Snap Baseline + Delta ON");
+                } else {
+                    self.delta_view = !self.delta_view;
+                    self.waterfall.clear();
+                }
+            }
             CMD_BAND => {
                 let len = SUB_BANDS.len();
                 self.band_idx = match step {
@@ -727,6 +801,9 @@ impl Page for RfNfcSeekPage {
                 self.freq_hz = SUB_BANDS[self.band_idx].default_hz;
                 self.sub_mod = SUB_BANDS[self.band_idx].default_mod;
                 self.waterfall.clear();
+                self.baseline_dbm = None;
+                self.baseline_left = 0;
+                self.delta_view = false;
                 self.refresh_ctx();
                 self.send(CapCmd::SetBand(self.band_idx));
             }
@@ -858,23 +935,44 @@ impl Page for RfNfcSeekPage {
 
         match self.mode {
             CapMode::SubGhz if self.analyzer_view => {
-                // Dedicated Full-Screen RSSI Spectrum Analyzer + Max-Hold + Marker + Thermal Waterfall!
+                // Dedicated Full-Screen RSSI Spectrum Analyzer + Baseline/Delta Anomaly + Marker + Thermal Waterfall!
                 let band = &SUB_BANDS[self.band_idx];
                 let mbin = self.marker_bin.min(SPECTRUM_BINS - 1);
                 let m_hz = self.marker_freq_hz();
                 let m_live = self.tel.spectrum_dbm[mbin];
                 let m_peak = self.tel.max_hold_dbm[mbin];
+                let delta_on = self.delta_view && self.baseline_dbm.is_some();
 
                 // 1. Marker readout header (16 px)
                 let r1 = ui.take(16);
-                let hdr = format!(
-                    "MKR {}MHz  {:.0}dBm  PK:{:.0}  FLR:{:.0}",
-                    fmt_mhz(m_hz),
-                    m_live,
-                    m_peak,
-                    self.tel.noise_dbm
-                );
-                t.f.small_bold.draw_elided(ui.canvas(), x, r1.y + 11, &hdr, w, t.c.accent);
+                let hdr = if let Some(base) = self.baseline_dbm.as_ref() {
+                    let dm = m_live - base[mbin];
+                    let tag = if dm >= 6.0 { "NEW!" } else if delta_on { "DELTA" } else { "BASE" };
+                    format!(
+                        "{} {}MHz {:+.0}dB PK:{:.0} {}",
+                        if delta_on { "dMKR" } else { "MKR" },
+                        fmt_mhz(m_hz),
+                        dm,
+                        m_peak,
+                        tag
+                    )
+                } else if self.baseline_left > 0 {
+                    format!("CAPTURING BASELINE ({} left)…", self.baseline_left)
+                } else {
+                    format!(
+                        "MKR {}MHz  {:.0}dBm  PK:{:.0}  FLR:{:.0}",
+                        fmt_mhz(m_hz),
+                        m_live,
+                        m_peak,
+                        self.tel.noise_dbm
+                    )
+                };
+                let hdr_col = if self.baseline_dbm.is_some_and(|b| m_live - b[mbin] >= 6.0) {
+                    t.c.tone(Tone::Critical)
+                } else {
+                    t.c.accent
+                };
+                t.f.small_bold.draw_elided(ui.canvas(), x, r1.y + 11, &hdr, w, hdr_col);
 
                 // 2. Spectrum plot (54 px if waterfall on, 94 px if spectrum-only)
                 let spec_h = if self.show_waterfall { 54 } else { 94 };
@@ -887,39 +985,71 @@ impl Page for RfNfcSeekPage {
                 let iw = (sbox.w - 4).max(1);
                 let ih = (sbox.h - 4).max(1);
 
-                // Horizontal dBm reference grid (-50, -75, -100 dBm over -110..-35 dBm range)
-                let dbm_to_y = |dbm: f32| -> i32 {
-                    let norm = ((dbm + 110.0) / 75.0).clamp(0.0, 1.0);
+                // Y mapping: Absolute (-110..-35 dBm) or Delta (0..+36 dB)
+                let val_to_y = |v: f32| -> i32 {
+                    let norm = if delta_on {
+                        (v / 36.0).clamp(0.0, 1.0)
+                    } else {
+                        ((v + 110.0) / 75.0).clamp(0.0, 1.0)
+                    };
                     iy + ih - (norm * ih as f32) as i32
                 };
-                for ref_dbm in [-50.0f32, -75.0, -100.0] {
-                    let gy = dbm_to_y(ref_dbm);
-                    ui.canvas().fill(Rect::new(ix, gy, iw, 1), rgb565(32, 42, 58));
+                if delta_on {
+                    for ref_d in [10.0f32, 20.0, 30.0] {
+                        let gy = val_to_y(ref_d);
+                        ui.canvas().fill(Rect::new(ix, gy, iw, 1), rgb565(32, 42, 58));
+                    }
+                    let ty = val_to_y(6.0);
+                    ui.canvas().fill(Rect::new(ix, ty, iw, 1), rgb565(160, 48, 48));
+                } else {
+                    for ref_dbm in [-50.0f32, -75.0, -100.0] {
+                        let gy = val_to_y(ref_dbm);
+                        ui.canvas().fill(Rect::new(ix, gy, iw, 1), rgb565(32, 42, 58));
+                    }
+                    let flr_y = val_to_y(self.tel.noise_dbm);
+                    ui.canvas().fill(Rect::new(ix, flr_y, iw, 1), rgb565(55, 72, 95));
                 }
 
-                // Noise floor dashed-like line
-                let flr_y = dbm_to_y(self.tel.noise_dbm);
-                ui.canvas().fill(Rect::new(ix, flr_y, iw, 1), rgb565(55, 72, 95));
-
-                // Live RSSI bars + Max-Hold peak trace
+                // Live RSSI (or Delta) bars + Baseline trace + Red Anomaly highlight + Max-Hold
                 for i in 0..SPECTRUM_BINS {
                     let bx0 = ix + (i as i32 * iw) / SPECTRUM_BINS as i32;
                     let bx1 = ix + ((i + 1) as i32 * iw) / SPECTRUM_BINS as i32;
                     let bw = (bx1 - bx0).max(1);
 
-                    let live_y = dbm_to_y(self.tel.spectrum_dbm[i]);
+                    let base_v = self.baseline_dbm.map(|b| b[i]);
+                    let delta_v = base_v.map(|b| self.tel.spectrum_dbm[i] - b).unwrap_or(0.0);
+                    let is_anom = base_v.is_some() && delta_v >= 6.0;
+
+                    let plot_v = if delta_on { delta_v.max(0.0) } else { self.tel.spectrum_dbm[i] };
+                    let live_y = val_to_y(plot_v);
                     let bh = (iy + ih - live_y).max(0);
                     if bh > 0 {
                         let snr = self.tel.spectrum_dbm[i] - self.tel.noise_dbm;
-                        let col = if snr >= self.tel.threshold_db as f32 {
+                        let col = if is_anom {
+                            t.c.tone(Tone::Critical)
+                        } else if snr >= self.tel.threshold_db as f32 {
                             t.c.tone(Tone::Ok)
                         } else {
                             t.c.accent
                         };
                         ui.canvas().fill(Rect::new(bx0, live_y, bw, bh), col);
                     }
+                    if let Some(bv) = base_v {
+                        if !delta_on {
+                            let by = val_to_y(bv);
+                            ui.canvas().fill(Rect::new(bx0, by, bw, 1), rgb565(45, 212, 191));
+                        }
+                        if is_anom {
+                            ui.canvas().fill(Rect::new(bx0, iy, bw, 3), t.c.tone(Tone::Critical));
+                        }
+                    }
                     if self.show_max_hold {
-                        let pk_y = dbm_to_y(self.tel.max_hold_dbm[i]);
+                        let pk_v = if delta_on {
+                            (self.tel.max_hold_dbm[i] - base_v.unwrap_or(self.tel.noise_dbm)).max(0.0)
+                        } else {
+                            self.tel.max_hold_dbm[i]
+                        };
+                        let pk_y = val_to_y(pk_v);
                         ui.canvas().fill(Rect::new(bx0, pk_y, bw, 2), t.c.tone(Tone::Warning));
                     }
                 }
@@ -957,9 +1087,8 @@ impl Page for RfNfcSeekPage {
 
                 // 4. Frequency axis footer (14 px)
                 let r4 = ui.take(14);
-                let mid_hz = band.start_hz + (band.end_hz - band.start_hz) / 2;
                 let s_lbl = fmt_mhz(band.start_hz);
-                let c_lbl = format!("{} (Enter=Rec · a=Back)", fmt_mhz(mid_hz));
+                let c_lbl = "b=Base v=Delta Ent=Rec".to_string();
                 let e_lbl = fmt_mhz(band.end_hz);
                 t.f.small.draw(ui.canvas(), x, r4.y + 10, &s_lbl, t.c.muted);
                 let ew = t.f.small.measure(&e_lbl);

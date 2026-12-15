@@ -1,6 +1,6 @@
 {
   "package_name": "rfnfcseek",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "app_name": "RfNfcSeek",
   "bin_name": "rfnfcseek",
   "description": "Sub-GHz (CC1101) monitor & full NFC suite (ST25R3916: Read, Dump, Write, Copy, Magic Clone & Emulate).",
