@@ -45,6 +45,35 @@ const CMD_INSPECT_BURST: u32 = 11;
 const CMD_DEEP_CAPTURE: u32 = 12;
 const CMD_DEEP_DURATION: u32 = 13;
 const CMD_DEEP_BW: u32 = 14;
+const CMD_ANALYZER: u32 = 15;
+const CMD_CLEAR_PEAKS: u32 = 16;
+const CMD_TOGGLE_WFALL: u32 = 17;
+const CMD_TOGGLE_MAXHOLD: u32 = 18;
+
+const WFALL_ROWS: usize = 22;
+
+#[inline]
+fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+}
+
+/// Thermal RF colormap (0..100 -> deep navy -> cyan -> green -> yellow -> red).
+fn thermal_color(val: u8) -> u16 {
+    let v = val.min(100) as i32;
+    let (r, g, b) = if v < 25 {
+        (4, 10 + v * 3, 28 + v * 6)
+    } else if v < 50 {
+        let t = v - 25;
+        (4, 85 + t * 6, 178 - t * 4)
+    } else if v < 75 {
+        let t = v - 50;
+        (t * 10, 235, 78 - t * 3)
+    } else {
+        let t = v - 75;
+        (250, (235 - t * 8).max(20), 0)
+    };
+    rgb565(r as u8, g as u8, b as u8)
+}
 
 // NFC Suite commands on main page
 const CMD_NFC_WRITE_URI: u32 = 20;
@@ -95,6 +124,12 @@ struct RfNfcSeekPage {
     threshold_db: i32,
     deep_duration_s: u32,
     deep_narrow_bw: bool,
+    analyzer_view: bool,
+    show_max_hold: bool,
+    show_waterfall: bool,
+    marker_bin: usize,
+    waterfall: Vec<[u8; SPECTRUM_BINS]>,
+    last_sweep_seen: u32,
     use_demo: bool,
     keep_awake: bool,
     zone_id: String,
@@ -130,6 +165,12 @@ impl RfNfcSeekPage {
             threshold_db: 14,
             deep_duration_s: 120,
             deep_narrow_bw: false,
+            analyzer_view: false,
+            show_max_hold: true,
+            show_waterfall: true,
+            marker_bin: SPECTRUM_BINS / 2,
+            waterfall: Vec::with_capacity(WFALL_ROWS),
+            last_sweep_seen: 0,
             use_demo: sim_mode,
             keep_awake: false,
             zone_id: "zone-1".into(),
@@ -143,9 +184,23 @@ impl RfNfcSeekPage {
         }
     }
 
+    fn marker_freq_hz(&self) -> u32 {
+        let b = &SUB_BANDS[self.band_idx];
+        let span = b.end_hz.saturating_sub(b.start_hz).max(1);
+        b.start_hz
+            + ((span as u64 * self.marker_bin.min(SPECTRUM_BINS - 1) as u64)
+                / (SPECTRUM_BINS as u64 - 1)) as u32
+    }
+
     fn refresh_ctx(&mut self) {
         self.ctx_str = match self.mode {
-            CapMode::SubGhz => format!("{} · {}", self.tel.zone_name, SUB_BANDS[self.band_idx].name),
+            CapMode::SubGhz => {
+                if self.analyzer_view {
+                    format!("RSSI Spec · {}", SUB_BANDS[self.band_idx].name)
+                } else {
+                    format!("{} · {}", self.tel.zone_name, SUB_BANDS[self.band_idx].name)
+                }
+            }
             CapMode::Nfc => match self.tel.status {
                 CapStatus::NfcEmulating => "NFC Emulate".into(),
                 CapStatus::NfcWriting => "NFC Write".into(),
@@ -255,6 +310,17 @@ impl Page for RfNfcSeekPage {
     }
 
     fn bars(&self) -> Bars {
+        if self.mode == CapMode::SubGhz && self.analyzer_view {
+            return Bars::top()
+                .chip(5, Chip::new("radio", SUB_BANDS[self.band_idx].id).runs(CMD_BAND))
+                .chip(6, Chip::new("rotate-ccw", "ClrPk").runs(CMD_CLEAR_PEAKS))
+                .chip(
+                    7,
+                    Chip::new("layers", "Wfall")
+                        .runs(CMD_TOGGLE_WFALL)
+                        .on(self.show_waterfall),
+                );
+        }
         let mode_lbl = match self.mode {
             CapMode::SubGhz => "NFC",
             CapMode::Nfc => "SubGHz",
@@ -330,6 +396,14 @@ impl Page for RfNfcSeekPage {
         }
 
         c.group("Sub-GHz Radio");
+        c.add(Command::toggle(
+            CMD_ANALYZER,
+            "RSSI Spectrum Analyzer",
+            self.analyzer_view,
+        ).keys("a"));
+        c.add(Command::action(CMD_CLEAR_PEAKS, "Clear Peak-Hold & Waterfall").keys("p"));
+        c.add(Command::toggle(CMD_TOGGLE_WFALL, "Spectrum Waterfall", self.show_waterfall).keys("h"));
+        c.add(Command::toggle(CMD_TOGGLE_MAXHOLD, "Max-Hold Trace", self.show_max_hold));
         c.add(Command::action(
             CMD_DEEP_CAPTURE,
             if self.tel.deep_active {
@@ -459,6 +533,16 @@ impl Page for RfNfcSeekPage {
                 self.last_seq = snap.seq;
                 self.freq_hz = snap.freq_hz;
                 self.scanning = snap.scanning;
+                if snap.mode == CapMode::SubGhz
+                    && snap.scanning
+                    && snap.sweep_count != self.last_sweep_seen
+                {
+                    self.last_sweep_seen = snap.sweep_count;
+                    if self.waterfall.len() >= WFALL_ROWS {
+                        self.waterfall.pop();
+                    }
+                    self.waterfall.insert(0, snap.spectrum);
+                }
                 self.tel = snap;
                 self.refresh_ctx();
                 cx.redraw();
@@ -613,6 +697,27 @@ impl Page for RfNfcSeekPage {
                 self.deep_narrow_bw = !self.deep_narrow_bw;
                 self.send(CapCmd::SetDeepNarrowBw(self.deep_narrow_bw));
             }
+            CMD_ANALYZER => {
+                self.analyzer_view = !self.analyzer_view;
+                if self.analyzer_view {
+                    self.mode = CapMode::SubGhz;
+                    self.scanning = true;
+                    self.send(CapCmd::SetMode(CapMode::SubGhz));
+                    self.send(CapCmd::SetScanning(true));
+                }
+                self.refresh_ctx();
+            }
+            CMD_CLEAR_PEAKS => {
+                self.waterfall.clear();
+                self.send(CapCmd::ResetMaxHold);
+                cx.toast("Max-Hold cleared");
+            }
+            CMD_TOGGLE_WFALL => {
+                self.show_waterfall = !self.show_waterfall;
+            }
+            CMD_TOGGLE_MAXHOLD => {
+                self.show_max_hold = !self.show_max_hold;
+            }
             CMD_BAND => {
                 let len = SUB_BANDS.len();
                 self.band_idx = match step {
@@ -621,6 +726,7 @@ impl Page for RfNfcSeekPage {
                 };
                 self.freq_hz = SUB_BANDS[self.band_idx].default_hz;
                 self.sub_mod = SUB_BANDS[self.band_idx].default_mod;
+                self.waterfall.clear();
                 self.refresh_ctx();
                 self.send(CapCmd::SetBand(self.band_idx));
             }
@@ -677,7 +783,43 @@ impl Page for RfNfcSeekPage {
         }
     }
 
-    fn key(&mut self, key: Key, _: &mut Cx) {
+    fn key(&mut self, key: Key, cx: &mut Cx) {
+        if self.mode == CapMode::SubGhz && self.analyzer_view {
+            match key {
+                Key::Left => {
+                    self.marker_bin = self.marker_bin.saturating_sub(2);
+                    cx.redraw();
+                }
+                Key::Right => {
+                    self.marker_bin = (self.marker_bin + 2).min(SPECTRUM_BINS - 1);
+                    cx.redraw();
+                }
+                Key::Up => {
+                    // Jump marker directly to strongest peak bin!
+                    self.marker_bin = self.tel.peak_bin.min(SPECTRUM_BINS - 1);
+                    cx.redraw();
+                }
+                Key::Down => {
+                    self.show_max_hold = !self.show_max_hold;
+                    cx.redraw();
+                }
+                Key::Enter => {
+                    // Lock & start Deep Capture (.sub) on the exact Marker frequency!
+                    let mhz = self.marker_freq_hz();
+                    self.analyzer_view = false;
+                    self.freq_hz = mhz;
+                    self.scanning = false;
+                    self.send(CapCmd::StartDeepCapture {
+                        freq_hz: mhz,
+                        duration_secs: self.deep_duration_s,
+                        narrow_bw: self.deep_narrow_bw,
+                    });
+                    cx.toast(&format!("REC {} MHz (50us .sub)", fmt_mhz(mhz)));
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.mode == CapMode::SubGhz {
             match key {
                 Key::Left => self.send(CapCmd::StepSub(-1)),
@@ -715,6 +857,116 @@ impl Page for RfNfcSeekPage {
         let (x, w) = ui.column();
 
         match self.mode {
+            CapMode::SubGhz if self.analyzer_view => {
+                // Dedicated Full-Screen RSSI Spectrum Analyzer + Max-Hold + Marker + Thermal Waterfall!
+                let band = &SUB_BANDS[self.band_idx];
+                let mbin = self.marker_bin.min(SPECTRUM_BINS - 1);
+                let m_hz = self.marker_freq_hz();
+                let m_live = self.tel.spectrum_dbm[mbin];
+                let m_peak = self.tel.max_hold_dbm[mbin];
+
+                // 1. Marker readout header (16 px)
+                let r1 = ui.take(16);
+                let hdr = format!(
+                    "MKR {}MHz  {:.0}dBm  PK:{:.0}  FLR:{:.0}",
+                    fmt_mhz(m_hz),
+                    m_live,
+                    m_peak,
+                    self.tel.noise_dbm
+                );
+                t.f.small_bold.draw_elided(ui.canvas(), x, r1.y + 11, &hdr, w, t.c.accent);
+
+                // 2. Spectrum plot (54 px if waterfall on, 94 px if spectrum-only)
+                let spec_h = if self.show_waterfall { 54 } else { 94 };
+                let r2 = ui.take(spec_h);
+                let sbox = Rect::new(x, r2.y + 1, w, r2.h - 2);
+                ui.canvas().round_rect(sbox, 3, t.c.surface);
+
+                let ix = sbox.x + 2;
+                let iy = sbox.y + 2;
+                let iw = (sbox.w - 4).max(1);
+                let ih = (sbox.h - 4).max(1);
+
+                // Horizontal dBm reference grid (-50, -75, -100 dBm over -110..-35 dBm range)
+                let dbm_to_y = |dbm: f32| -> i32 {
+                    let norm = ((dbm + 110.0) / 75.0).clamp(0.0, 1.0);
+                    iy + ih - (norm * ih as f32) as i32
+                };
+                for ref_dbm in [-50.0f32, -75.0, -100.0] {
+                    let gy = dbm_to_y(ref_dbm);
+                    ui.canvas().fill(Rect::new(ix, gy, iw, 1), rgb565(32, 42, 58));
+                }
+
+                // Noise floor dashed-like line
+                let flr_y = dbm_to_y(self.tel.noise_dbm);
+                ui.canvas().fill(Rect::new(ix, flr_y, iw, 1), rgb565(55, 72, 95));
+
+                // Live RSSI bars + Max-Hold peak trace
+                for i in 0..SPECTRUM_BINS {
+                    let bx0 = ix + (i as i32 * iw) / SPECTRUM_BINS as i32;
+                    let bx1 = ix + ((i + 1) as i32 * iw) / SPECTRUM_BINS as i32;
+                    let bw = (bx1 - bx0).max(1);
+
+                    let live_y = dbm_to_y(self.tel.spectrum_dbm[i]);
+                    let bh = (iy + ih - live_y).max(0);
+                    if bh > 0 {
+                        let snr = self.tel.spectrum_dbm[i] - self.tel.noise_dbm;
+                        let col = if snr >= self.tel.threshold_db as f32 {
+                            t.c.tone(Tone::Ok)
+                        } else {
+                            t.c.accent
+                        };
+                        ui.canvas().fill(Rect::new(bx0, live_y, bw, bh), col);
+                    }
+                    if self.show_max_hold {
+                        let pk_y = dbm_to_y(self.tel.max_hold_dbm[i]);
+                        ui.canvas().fill(Rect::new(bx0, pk_y, bw, 2), t.c.tone(Tone::Warning));
+                    }
+                }
+
+                // Vertical Marker cursor line
+                let mx = ix + (mbin as i32 * iw) / SPECTRUM_BINS as i32;
+                ui.canvas().fill(Rect::new(mx, iy, 1, ih), t.c.tone(Tone::Critical));
+
+                // 3. Optional Scrolling Thermal Waterfall (42 px)
+                if self.show_waterfall {
+                    let r3 = ui.take(42);
+                    let wbox = Rect::new(x, r3.y + 2, w, r3.h - 3);
+                    ui.canvas().fill(wbox, rgb565(6, 10, 18));
+                    let wx = wbox.x + 2;
+                    let wy = wbox.y + 1;
+                    let ww = (wbox.w - 4).max(1);
+                    let row_h = ((wbox.h - 2) / WFALL_ROWS as i32).max(1);
+                    for (ri, row) in self.waterfall.iter().take(WFALL_ROWS).enumerate() {
+                        let ry = wy + ri as i32 * row_h;
+                        if ry + row_h > wbox.y + wbox.h {
+                            break;
+                        }
+                        for (i, &val) in row.iter().enumerate() {
+                            let bx0 = wx + (i as i32 * ww) / SPECTRUM_BINS as i32;
+                            let bx1 = wx + ((i + 1) as i32 * ww) / SPECTRUM_BINS as i32;
+                            ui.canvas().fill(
+                                Rect::new(bx0, ry, (bx1 - bx0).max(1), row_h),
+                                thermal_color(val),
+                            );
+                        }
+                    }
+                    // Marker tick on waterfall too
+                    ui.canvas().fill(Rect::new(mx, wy, 1, wbox.h - 2), rgb565(255, 255, 255));
+                }
+
+                // 4. Frequency axis footer (14 px)
+                let r4 = ui.take(14);
+                let mid_hz = band.start_hz + (band.end_hz - band.start_hz) / 2;
+                let s_lbl = fmt_mhz(band.start_hz);
+                let c_lbl = format!("{} (Enter=Rec · a=Back)", fmt_mhz(mid_hz));
+                let e_lbl = fmt_mhz(band.end_hz);
+                t.f.small.draw(ui.canvas(), x, r4.y + 10, &s_lbl, t.c.muted);
+                let ew = t.f.small.measure(&e_lbl);
+                t.f.small.draw(ui.canvas(), x + w - ew, r4.y + 10, &e_lbl, t.c.muted);
+                let cw = t.f.small.measure(&c_lbl);
+                t.f.small.draw(ui.canvas(), x + (w - cw) / 2, r4.y + 10, &c_lbl, t.c.muted);
+            }
             CapMode::SubGhz => {
                 // 1. Frequency + modulation badge (30 px)
                 let r1 = ui.take(30);

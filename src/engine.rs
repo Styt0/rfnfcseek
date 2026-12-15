@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub const SPECTRUM_BINS: usize = 64;
+pub const SPECTRUM_BINS: usize = 96;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapMode {
@@ -49,6 +49,9 @@ pub struct CapTelemetry {
     pub noise_dbm: f32,
     pub threshold_db: i32,
     pub spectrum: [u8; SPECTRUM_BINS],
+    pub spectrum_dbm: [f32; SPECTRUM_BINS],
+    pub max_hold_dbm: [f32; SPECTRUM_BINS],
+    pub peak_bin: usize,
     pub last_burst: Option<BurstCapture>,
     pub last_tag: Option<NfcTagRead>,
     pub nfc_op_label: Option<String>,
@@ -85,6 +88,9 @@ impl CapTelemetry {
             noise_dbm: -100.0,
             threshold_db: cfg.threshold_db,
             spectrum: [0; SPECTRUM_BINS],
+            spectrum_dbm: [-110.0; SPECTRUM_BINS],
+            max_hold_dbm: [-110.0; SPECTRUM_BINS],
+            peak_bin: SPECTRUM_BINS / 2,
             last_burst: None,
             last_tag: None,
             nfc_op_label: None,
@@ -135,6 +141,7 @@ pub enum CapCmd {
     },
     StopDeepCapture,
     SetDeepNarrowBw(bool),
+    ResetMaxHold,
     NfcStartOp(NfcOpRequest, String),
     NfcStartEmulate(EmulateProfile),
     NfcCancelOp,
@@ -230,6 +237,10 @@ fn worker_main(
     let mut rssi_dbm = -100.0f32;
     let mut noise_dbm = -98.0f32;
     let mut spectrum = [0u8; SPECTRUM_BINS];
+    let mut spectrum_dbm = [-110.0f32; SPECTRUM_BINS];
+    let mut max_hold_dbm = [-110.0f32; SPECTRUM_BINS];
+    let mut peak_bin = SPECTRUM_BINS / 2;
+    let mut last_spec_write = Instant::now();
     let mut last_burst: Option<BurstCapture> = None;
     let mut last_tag: Option<NfcTagRead> = None;
     let mut last_op_result: Option<NfcOpResult> = None;
@@ -248,6 +259,9 @@ fn worker_main(
                    rssi_dbm: f32,
                    noise_dbm: f32,
                    spectrum: &[u8; SPECTRUM_BINS],
+                   spectrum_dbm: &[f32; SPECTRUM_BINS],
+                   max_hold_dbm: &[f32; SPECTRUM_BINS],
+                   peak_bin: usize,
                    last_burst: &Option<BurstCapture>,
                    last_tag: &Option<NfcTagRead>,
                    last_op_result: &Option<NfcOpResult>,
@@ -287,6 +301,9 @@ fn worker_main(
             g.noise_dbm = noise_dbm;
             g.threshold_db = cfg.threshold_db;
             g.spectrum = *spectrum;
+            g.spectrum_dbm = *spectrum_dbm;
+            g.max_hold_dbm = *max_hold_dbm;
+            g.peak_bin = peak_bin;
             g.last_burst = last_burst.clone();
             g.last_tag = last_tag.clone();
             g.nfc_op_label = nfc_op_label;
@@ -355,6 +372,9 @@ fn worker_main(
                     cfg.freq_hz = b.default_hz;
                     cfg.sub_mod = b.default_mod;
                     spectrum.fill(0);
+                    spectrum_dbm.fill(-110.0);
+                    max_hold_dbm.fill(-110.0);
+                    peak_bin = SPECTRUM_BINS / 2;
                     if let Some(r) = sub.as_mut() {
                         let _ = r.set_modulation(cfg.sub_mod);
                     }
@@ -439,6 +459,9 @@ fn worker_main(
                         d.configured = false;
                     }
                 }
+                CapCmd::ResetMaxHold => {
+                    max_hold_dbm = spectrum_dbm;
+                }
                 CapCmd::NfcStartOp(op, label) => {
                     if cfg.mode != CapMode::Nfc {
                         if let Some(r) = sub.as_mut() {
@@ -521,7 +544,7 @@ fn worker_main(
                         status_line = e.to_string();
                         publish(
                             &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
-                            &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                            &spectrum, &spectrum_dbm, &max_hold_dbm, peak_bin, &last_burst, &last_tag, &last_op_result, &emu_status,
                             &chip_info, sweep_count, &status_line, &mut last_save,
                         );
                         if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(500)) {
@@ -551,7 +574,7 @@ fn worker_main(
                         status_line = e.to_string();
                         publish(
                             &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
-                            &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                            &spectrum, &spectrum_dbm, &max_hold_dbm, peak_bin, &last_burst, &last_tag, &last_op_result, &emu_status,
                             &chip_info, sweep_count, &status_line, &mut last_save,
                         );
                         if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(500)) {
@@ -662,6 +685,7 @@ fn worker_main(
                     let mut vals = [-110.0f32; SPECTRUM_BINS];
                     let mut best_rssi = -130.0f32;
                     let mut best_freq = band.default_hz;
+                    let mut best_idx = SPECTRUM_BINS / 2;
 
                     let mut failed = false;
                     for i in 0..SPECTRUM_BINS {
@@ -679,6 +703,7 @@ fn worker_main(
                         if dbm > best_rssi {
                             best_rssi = dbm;
                             best_freq = f;
+                            best_idx = i;
                         }
                     }
                     if failed {
@@ -693,11 +718,32 @@ fn worker_main(
                     noise_dbm = noise_dbm * 0.7 + floor * 0.3;
 
                     for (i, &v) in vals.iter().enumerate() {
+                        spectrum_dbm[i] = v;
+                        if v > max_hold_dbm[i] {
+                            max_hold_dbm[i] = v;
+                        }
                         let norm = ((v - (noise_dbm - 2.0)) / 50.0).clamp(0.0, 1.0);
                         spectrum[i] = (norm * 100.0) as u8;
                     }
+                    peak_bin = best_idx;
                     sweep_count = sweep_count.wrapping_add(1);
                     rssi_dbm = best_rssi;
+
+                    if last_spec_write.elapsed() >= Duration::from_millis(450) {
+                        if let Ok(st) = store.lock() {
+                            st.write_live_spectrum(
+                                band.id,
+                                band.name,
+                                band.start_hz,
+                                band.end_hz,
+                                noise_dbm,
+                                &spectrum_dbm,
+                                &max_hold_dbm,
+                                sweep_count,
+                            );
+                        }
+                        last_spec_write = Instant::now();
+                    }
 
                     let is_skipped = store
                         .lock()
@@ -771,7 +817,7 @@ fn worker_main(
 
                 publish(
                     &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm, &spectrum,
-                    &last_burst, &last_tag, &last_op_result, &emu_status, &chip_info, sweep_count,
+                    &spectrum_dbm, &max_hold_dbm, peak_bin, &last_burst, &last_tag, &last_op_result, &emu_status, &chip_info, sweep_count,
                     &status_line, &mut last_save,
                 );
             }
@@ -814,7 +860,7 @@ fn worker_main(
                         }
                         publish(
                             &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
-                            &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                            &spectrum, &spectrum_dbm, &max_hold_dbm, peak_bin, &last_burst, &last_tag, &last_op_result, &emu_status,
                             &chip_info, sweep_count, &status_line, &mut last_save,
                         );
                         thread::sleep(Duration::from_millis(160));
@@ -858,7 +904,7 @@ fn worker_main(
                         }
                         publish(
                             &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
-                            &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                            &spectrum, &spectrum_dbm, &max_hold_dbm, peak_bin, &last_burst, &last_tag, &last_op_result, &emu_status,
                             &chip_info, sweep_count, &status_line, &mut last_save,
                         );
                         thread::sleep(Duration::from_millis(35));
@@ -898,7 +944,7 @@ fn worker_main(
                             }
                             publish(
                                 &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
-                                &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                                &spectrum, &spectrum_dbm, &max_hold_dbm, peak_bin, &last_burst, &last_tag, &last_op_result, &emu_status,
                                 &chip_info, sweep_count, &status_line, &mut last_save,
                             );
                             thread::sleep(Duration::from_millis(180));
@@ -908,7 +954,7 @@ fn worker_main(
                             status_line = "NFC paused · press 6 to poll".into();
                             publish(
                                 &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
-                                &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
+                                &spectrum, &spectrum_dbm, &max_hold_dbm, peak_bin, &last_burst, &last_tag, &last_op_result, &emu_status,
                                 &chip_info, sweep_count, &status_line, &mut last_save,
                             );
                             thread::sleep(Duration::from_millis(200));
@@ -934,7 +980,7 @@ fn worker_main(
     status = CapStatus::Paused;
     status_line = "Paused (Cap powered down)".into();
     publish(
-        &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm, &spectrum, &last_burst,
+        &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm, &spectrum, &spectrum_dbm, &max_hold_dbm, peak_bin, &last_burst,
         &last_tag, &last_op_result, &emu_status, &chip_info, sweep_count, &status_line,
         &mut last_save,
     );

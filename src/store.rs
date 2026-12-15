@@ -153,6 +153,7 @@ pub struct CapStore {
     captures_dir: PathBuf,
     nfc_path: PathBuf,
     events_path: PathBuf,
+    live_spec_path: PathBuf,
     last_event_ts: BTreeMap<(String, u32), u64>,
     pub active_zone: SubZone,
     pub zones: Vec<ZoneSummary>,
@@ -165,6 +166,7 @@ impl CapStore {
         let captures_dir = data_dir.join("captures");
         let nfc_path = data_dir.join("nfc_tags.tsv");
         let events_path = data_dir.join("burst_events.tsv");
+        let live_spec_path = data_dir.join("live_spec.json");
         let _ = fs::create_dir_all(&zones_dir);
         let _ = fs::create_dir_all(&captures_dir);
 
@@ -183,10 +185,56 @@ impl CapStore {
             captures_dir,
             nfc_path,
             events_path,
+            live_spec_path,
             last_event_ts: BTreeMap::new(),
             active_zone,
             zones,
             nfc_tags,
+        }
+    }
+
+    /// Atomically publish latest live RSSI sweep snapshot for PC Log Studio Spectrum Analyzer.
+    pub fn write_live_spectrum(
+        &self,
+        band_id: &str,
+        band_name: &str,
+        start_hz: u32,
+        end_hz: u32,
+        noise_dbm: f32,
+        bins_dbm: &[f32],
+        max_hold_dbm: &[f32],
+        sweep_count: u32,
+    ) {
+        use std::fmt::Write;
+        let mut s = String::with_capacity(1400);
+        let _ = write!(
+            s,
+            "{{\"ts\":{},\"band_id\":\"{}\",\"band_name\":\"{}\",\"start_hz\":{},\"end_hz\":{},\"noise_dbm\":{:.1},\"sweep\":{},\"bins_dbm\":[",
+            unix_now(),
+            san(band_id),
+            san(band_name),
+            start_hz,
+            end_hz,
+            noise_dbm,
+            sweep_count
+        );
+        for (i, &v) in bins_dbm.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{v:.1}");
+        }
+        s.push_str("],\"max_hold_dbm\":[");
+        for (i, &v) in max_hold_dbm.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{v:.1}");
+        }
+        s.push_str("]}");
+        let tmp = self.live_spec_path.with_extension("tmp");
+        if fs::write(&tmp, s).is_ok() {
+            let _ = fs::rename(tmp, &self.live_spec_path);
         }
     }
 
