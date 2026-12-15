@@ -1,0 +1,12 @@
+Package: capseek
+Version: 0.2.0
+Architecture: arm64
+Maintainer: styto <styto@duck.com>
+Section: APPLaunch
+Priority: optional
+Homepage: https://github.com/Styt0/capseek
+Description: Sub-GHz (CC1101) & NFC (ST25R3916) Cap Monitor for Cardputer Zero
+ Native Gh0st OS SDK v1 monitor for the M5Stack CC1101 + ST25R3916 Cap.
+ Sweeps 433/868/315/915 ISM & PMR446 bands with live RSSI spectrum,
+ OOK/FSK burst capture, persistent location Zones, and 13.56 MHz NFC
+ UID/NDEF inspection & tag vault. Powers down Cap chips when paused.

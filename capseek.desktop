@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CapSeek
+Comment=Sub-GHz (CC1101) & NFC (ST25R3916) Monitor for Cardputer Zero Cap
+Exec=/usr/share/APPLaunch/bin/capseek
+Icon=share/images/capseek.png
+X-Gh0st-SDK=1
+X-Gh0st-Screen=any
+X-Gh0st-Permissions=

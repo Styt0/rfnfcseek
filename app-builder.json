@@ -1,0 +1,40 @@
+{
+  "package_name": "capseek",
+  "version": "0.2.0",
+  "app_name": "CapSeek",
+  "bin_name": "capseek",
+  "description": "Ultra-low-power Sub-GHz (CC1101) & NFC (ST25R3916) monitor with Zones and Tag Vault.",
+  "store": {
+    "summary": "Sub-GHz (CC1101) 433/868 Monitor & NFC (ST25R3916) Inspector",
+    "description": "CapSeek is a native Gh0st OS SDK v1 monitor for the M5Stack Cardputer Zero CC1101 + ST25R3916 Cap.\n\nFeatures:\n- CC1101 Sub-GHz Monitor (/dev/spidev0.1): fast RSSI spectrum across 433/868/315/915 ISM & PMR446, OOK/FSK burst capture & protocol hints, persistent location Zones.\n- ST25R3916 NFC Inspector (/dev/spidev0.2): ISO14443A 4-byte & 7-byte UID reading, NTAG/MIFARE classification, NDEF URI/Text decoding, and persistent Tag Vault.\n- Active-only lifecycle powers down both Cap chips (<1 uA) when paused.",
+    "categories": ["Radio & Comms", "Hardware & IoT"],
+    "screenshots": [
+      "screenshots/subghz.png",
+      "screenshots/subghz-log.png",
+      "screenshots/nfc.png"
+    ],
+    "icon": "icon-store.png",
+    "license": "MIT",
+    "source_repo": "https://github.com/Styt0/capseek",
+    "author": {
+      "github": "Styt0",
+      "display_name": "styto"
+    },
+    "share_code": "CAP1",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": false,
+      "additional_hardware": true,
+      "background_service": false,
+      "external_display": true
+    },
+    "locales": {
+      "nl": {
+        "title": "CapSeek",
+        "summary": "Sub-GHz (CC1101) 433/868 Monitor & NFC (ST25R3916) Inspector"
+      }
+    }
+  }
+}
