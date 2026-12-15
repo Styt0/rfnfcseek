@@ -51,6 +51,8 @@ const CMD_TOGGLE_WFALL: u32 = 17;
 const CMD_TOGGLE_MAXHOLD: u32 = 18;
 const CMD_BASELINE: u32 = 19;
 const CMD_DELTA_VIEW: u32 = 28;
+const CMD_CAPTURES_TX: u32 = 29;
+const CAP_TX_CONFIRM: u32 = 401;
 
 const WFALL_ROWS: usize = 22;
 
@@ -105,6 +107,7 @@ const ZN_DELETE: u32 = 303;
 enum Pending {
     TuneSub(u32),
     DeepCaptureSub(u32),
+    TxSub(u32, Vec<i32>, String),
     ZoneChanged,
     NfcOp(NfcOpRequest, String),
     NfcEmulate(EmulateProfile),
@@ -373,6 +376,7 @@ impl Page for RfNfcSeekPage {
                 .enabled(self.tel.last_burst.is_some()),
         );
         c.add(Command::action(CMD_OPEN_LOG, "Sub-GHz signal log").keys("l").opens());
+        c.add(Command::action(CMD_CAPTURES_TX, "Saved .sub Captures / TX").keys("r").opens());
         c.add(Command::action(CMD_NFC_VAULT, "NFC tag vault").keys("n").opens());
         c.add(Command::action(CMD_ZONES, "Sub-GHz zones").keys("o").opens());
 
@@ -514,6 +518,16 @@ impl Page for RfNfcSeekPage {
                     freq_hz: hz,
                     duration_secs: self.deep_duration_s,
                     narrow_bw: self.deep_narrow_bw,
+                });
+            }
+            Some(Pending::TxSub(hz, pulses, label)) => {
+                self.mode = CapMode::SubGhz;
+                self.freq_hz = hz;
+                self.scanning = false;
+                self.send(CapCmd::TxSubCapture {
+                    freq_hz: hz,
+                    pulses_us: pulses,
+                    label,
                 });
             }
             Some(Pending::ZoneChanged) => {
@@ -768,6 +782,11 @@ impl Page for RfNfcSeekPage {
             }
             CMD_TOGGLE_MAXHOLD => {
                 self.show_max_hold = !self.show_max_hold;
+            }
+            CMD_CAPTURES_TX => {
+                if let Some(st) = self.store.as_ref().cloned() {
+                    cx.push(CapturesTxPage::new(st, Arc::clone(&self.pending)));
+                }
             }
             CMD_BASELINE => {
                 if self.baseline_dbm.is_some() || self.baseline_left > 0 {
@@ -2041,6 +2060,109 @@ impl Page for NfcHexPage {
             };
             t.f.small.draw_elided(ui.canvas(), x, r.y + 11, &line, w, col);
         }
+    }
+}
+
+/// Saved `.sub` RAW Captures & Controlled CC1101 OOK TX/Replay Page (own devices only, with confirmation).
+struct CapturesTxPage {
+    store: Arc<Mutex<CapStore>>,
+    pending: Arc<Mutex<Option<Pending>>>,
+    items: Vec<(String, u32, usize)>,
+    list: List,
+}
+
+impl CapturesTxPage {
+    fn new(store: Arc<Mutex<CapStore>>, pending: Arc<Mutex<Option<Pending>>>) -> Self {
+        let items = store
+            .lock()
+            .map(|s| s.list_sub_captures())
+            .unwrap_or_default();
+        Self {
+            store,
+            pending,
+            items,
+            list: List::new(),
+        }
+    }
+}
+
+impl Page for CapturesTxPage {
+    fn title(&self) -> &str {
+        "Sub-GHz .sub TX"
+    }
+
+    fn icon(&self) -> &str {
+        "radio"
+    }
+
+    fn commands(&self, c: &mut Commands) {
+        c.group("TX Replay (Own Devices Only)");
+        c.add(
+            Command::action(CAP_TX_CONFIRM, "Replay selected .sub (OOK TX)")
+                .keys("Enter")
+                .confirm()
+                .enabled(!self.items.is_empty()),
+        );
+    }
+
+    fn command(&mut self, id: u32, _: Step, cx: &mut Cx) {
+        if id == CAP_TX_CONFIRM
+            && let Some((fname, _, _)) = self.items.get(self.list.selected()).cloned()
+        {
+            let loaded = self
+                .store
+                .lock()
+                .ok()
+                .and_then(|s| s.load_sub_capture(&fname));
+            if let Some((fhz, pulses)) = loaded {
+                if let Ok(mut p) = self.pending.lock() {
+                    *p = Some(Pending::TxSub(fhz, pulses, fname.clone()));
+                }
+                cx.toast(&format!("TX {} ({} MHz)", fname, fmt_mhz(fhz)));
+                cx.back();
+            } else {
+                cx.toast_tone(Tone::Warning, "Empty .sub capture");
+            }
+        }
+    }
+
+    fn key(&mut self, key: Key, cx: &mut Cx) {
+        if let Some(Action::Open(_)) = self.list.key(key)
+            && let Some((fname, fhz, _)) = self.items.get(self.list.selected()).cloned()
+        {
+            let msg = format!("TX {} @ {} MHz? (Own device only)", fname, fmt_mhz(fhz));
+            cx.ask(CAP_TX_CONFIRM, Dialog::confirm("Confirm OOK TX", &msg).yes("TX Now"));
+        }
+    }
+
+    fn answer(&mut self, id: u32, ans: Answer, cx: &mut Cx) {
+        if id == CAP_TX_CONFIRM && matches!(ans, Answer::Yes(_)) {
+            self.command(CAP_TX_CONFIRM, Step::Next, cx);
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui) {
+        if self.items.is_empty() {
+            let t = *ui.theme();
+            let (x, w) = ui.column();
+            let r = ui.take(40);
+            t.f.small.draw_elided(
+                ui.canvas(),
+                x,
+                r.y + 18,
+                "No .sub files yet. Press f (or Enter in Spectrum) to capture.",
+                w,
+                t.c.muted,
+            );
+            return;
+        }
+        let labels: Vec<String> = self
+            .items
+            .iter()
+            .map(|(f, hz, p)| format!("{} ({}M · {}p)", f, fmt_mhz(*hz), p))
+            .collect();
+        let rows: Vec<Row<'_>> = labels.iter().map(|s| Row::text(s)).collect();
+        ui.list(&self.list, &rows);
     }
 }
 

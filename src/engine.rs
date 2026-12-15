@@ -141,6 +141,11 @@ pub enum CapCmd {
     },
     StopDeepCapture,
     SetDeepNarrowBw(bool),
+    TxSubCapture {
+        freq_hz: u32,
+        pulses_us: Vec<i32>,
+        label: String,
+    },
     ResetMaxHold,
     NfcStartOp(NfcOpRequest, String),
     NfcStartEmulate(EmulateProfile),
@@ -457,6 +462,40 @@ fn worker_main(
                     if let Some(d) = deep.as_mut() {
                         d.narrow_bw = narrow;
                         d.configured = false;
+                    }
+                }
+                CapCmd::TxSubCapture {
+                    freq_hz,
+                    pulses_us,
+                    label,
+                } => {
+                    deep = None;
+                    cfg.mode = CapMode::SubGhz;
+                    if sub.is_none() {
+                        if !cfg.demo {
+                            set_cap_power(true);
+                        }
+                        if let Ok(r) = open_sub_radio(cfg.demo) {
+                            sub = Some(r);
+                        }
+                    }
+                    if let Some(r) = sub.as_mut() {
+                        status = CapStatus::NfcWriting;
+                        status_line = format!("TX {} ({:.3}MHz)…", label, freq_hz as f64 / 1e6);
+                        publish(
+                            &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
+                            &spectrum, &spectrum_dbm, &max_hold_dbm, peak_bin, &last_burst, &last_tag, &last_op_result, &emu_status,
+                            &chip_info, sweep_count, &status_line, &mut last_save,
+                        );
+                        match r.tx_raw_ook(freq_hz, &pulses_us) {
+                            Ok(n) => {
+                                status_line = format!("TX OK: {label} ({n}B @ {:.3}M)", freq_hz as f64 / 1e6);
+                            }
+                            Err(e) => {
+                                status_line = format!("TX failed: {e}");
+                            }
+                        }
+                        status = CapStatus::Holding;
                     }
                 }
                 CapCmd::ResetMaxHold => {

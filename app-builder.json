@@ -1,15 +1,16 @@
 {
   "package_name": "rfnfcseek",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "app_name": "RfNfcSeek",
   "bin_name": "rfnfcseek",
-  "description": "Sub-GHz (CC1101) monitor & full NFC suite (ST25R3916: Read, Dump, Write, Copy, Magic Clone & Emulate).",
+  "description": "Sub-GHz (CC1101) RSSI Spectrum + Waterfall + .sub Deep Capture & TX Replay + Full NFC Suite (ST25R3916).",
   "store": {
-    "summary": "Sub-GHz (CC1101) Monitor & Full NFC Suite (ST25R3916)",
-    "description": "RfNfcSeek is a native Gh0st OS SDK v1 RF & NFC suite for the M5Stack Cardputer Zero CC1101 + ST25R3916 Cap.\n\nFeatures:\n- CC1101 Sub-GHz Monitor (/dev/spidev0.1): fast RSSI spectrum across 433/868/315/915 ISM & PMR446, OOK/FSK burst capture with EV1527 & Nexus Weather decoding, waveform inspector, and persistent location Zones.\n- ST25R3916 Full NFC Suite (/dev/spidev0.2): ISO14443A 4/7/10-byte UID reading, NTAG GET_VERSION & RATS/ATS classification, full NTAG213/215/216 & Ultralight page dump, NDEF URI/Text writer, tag Copy, Magic Gen1A/Gen2 UID Clone, hardware ISO14443A Card Emulation, and persistent Tag Vault.\n- Active-only lifecycle automatically powers down the Cap 5V rail when paused to save battery.",
+    "summary": "Sub-GHz RSSI Spectrum/Waterfall, .sub Capture/TX & Full NFC Suite",
+    "description": "RfNfcSeek is a native Gh0st OS SDK v1 RF & NFC suite for the M5Stack Cardputer Zero CC1101 + ST25R3916 Cap.\n\nFeatures:\n- CC1101 Sub-GHz Analyzer (/dev/spidev0.1): 96-bin RSSI Spectrum + Max-Hold + Thermal Waterfall + Baseline & Delta Anomaly detector across 433/868/315/915 ISM & PMR446.\n- 8 built-in Sub-GHz decoders (EV1527/PT2262, KaKu/Nexa, Nexus/Prologue Weather, KeeLoq, Came, Nice FLO), 50 us Flipper-compatible .sub RAW Deep Capture, and confirmed OOK .sub TX/Replay for own-device lab testing.\n- ST25R3916 Full NFC Suite (/dev/spidev0.2): ISO14443A UID read, NTAG/Ultralight full page dump & Hex Viewer, NDEF URL/Text write, Erase, Tag Copy, Magic Gen1A/Gen2 UID Clone, hardware Card Emulation, and persistent Tag Vault.\n- Active-only lifecycle automatically powers down the Cap 5V rail when paused to save battery.",
     "categories": ["Radio & Comms", "Hardware & IoT"],
     "screenshots": [
       "screenshots/subghz.png",
+      "screenshots/spectrum-analyzer.png",
       "screenshots/subghz-log.png",
       "screenshots/nfc.png"
     ],

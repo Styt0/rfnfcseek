@@ -14,9 +14,11 @@ const CC1101_XTAL_HZ: f64 = 26_000_000.0;
 const SRES: u8 = 0x30;
 const SCAL: u8 = 0x33;
 const SRX: u8 = 0x34;
+const STX: u8 = 0x35;
 const SIDLE: u8 = 0x36;
 const SPWD: u8 = 0x39;
 const SFRX: u8 = 0x3A;
+const SFTX: u8 = 0x3B;
 
 // Configuration registers
 const IOCFG2: u8 = 0x00;
@@ -56,7 +58,10 @@ const TEST0: u8 = 0x2E;
 const PARTNUM: u8 = 0x30;
 const VERSION: u8 = 0x31;
 const RSSI: u8 = 0x34;
+const TXBYTES: u8 = 0x3A;
 const RXBYTES: u8 = 0x3B;
+const PATABLE: u8 = 0x3E;
+const TXFIFO: u8 = 0x3F;
 const RXFIFO: u8 = 0x3F;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +169,7 @@ pub trait SubRadio: Send {
         thresh_db: i32,
         m: SubMod,
     ) -> io::Result<BurstCapture>;
+    fn tx_raw_ook(&mut self, freq_hz: u32, pulses_us: &[i32]) -> io::Result<usize>;
     fn power_down(&mut self);
 }
 
@@ -234,6 +240,14 @@ impl HwCc1101 {
         self.spi.transfer(&tx, &mut rx)?;
         out.copy_from_slice(&rx[1..]);
         Ok(())
+    }
+
+    fn write_burst(&mut self, addr: u8, data: &[u8]) -> io::Result<()> {
+        let mut tx = Vec::with_capacity(data.len() + 1);
+        tx.push(addr | 0x40);
+        tx.extend_from_slice(data);
+        let mut rx = vec![0u8; tx.len()];
+        self.spi.transfer(&tx, &mut rx)
     }
 
     fn init_regs(&mut self, m: SubMod) -> io::Result<()> {
@@ -430,6 +444,83 @@ impl SubRadio for HwCc1101 {
         })
     }
 
+    fn tx_raw_ook(&mut self, freq_hz: u32, pulses_us: &[i32]) -> io::Result<usize> {
+        if pulses_us.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Empty .sub capture"));
+        }
+        // Pack signed microsecond pulses (+HIGH / -LOW) into 50 us/bit (20.0 kbps) raw OOK bitstream
+        let mut bits_bytes: Vec<u8> = Vec::with_capacity(4096);
+        let mut cur_byte = 0u8;
+        let mut bit_pos = 0u8;
+        let max_bytes = 20_000usize;
+        for &p in pulses_us {
+            let level = if p > 0 { 1u8 } else { 0u8 };
+            let n_bits = ((p.unsigned_abs() + 25) / 50).clamp(1, 2000) as usize;
+            for _ in 0..n_bits {
+                cur_byte = (cur_byte << 1) | level;
+                bit_pos += 1;
+                if bit_pos == 8 {
+                    bits_bytes.push(cur_byte);
+                    cur_byte = 0;
+                    bit_pos = 0;
+                    if bits_bytes.len() >= max_bytes {
+                        break;
+                    }
+                }
+            }
+            if bits_bytes.len() >= max_bytes {
+                break;
+            }
+        }
+        if bit_pos > 0 && bits_bytes.len() < max_bytes {
+            bits_bytes.push(cur_byte << (8 - bit_pos));
+        }
+        bits_bytes.push(0);
+        bits_bytes.push(0);
+
+        self.strobe(SIDLE)?;
+        self.strobe(SFTX)?;
+        self.set_freq(freq_hz)?;
+        self.write_reg(PKTCTRL0, 0x02)?;
+        self.write_reg(MDMCFG4, 0x89)?;
+        self.write_reg(MDMCFG3, 0x93)?;
+        self.write_reg(MDMCFG2, 0x30)?;
+        self.write_reg(FREND0, 0x11)?;
+        self.write_burst(PATABLE, &[0x00, 0xC0])?;
+        self.strobe(SCAL)?;
+        thread::sleep(Duration::from_millis(2));
+
+        let mut offset = 0usize;
+        let prefill = bits_bytes.len().min(60);
+        self.write_burst(TXFIFO, &bits_bytes[..prefill])?;
+        offset += prefill;
+        self.strobe(STX)?;
+
+        let mut loops = 0u32;
+        while offset < bits_bytes.len() && loops < 6000 {
+            let queued = (self.read_status(TXBYTES)? & 0x7F) as usize;
+            let free = 64usize.saturating_sub(queued);
+            if free >= 16 {
+                let take = (free - 4).min(bits_bytes.len() - offset).min(32);
+                self.write_burst(TXFIFO, &bits_bytes[offset..offset + take])?;
+                offset += take;
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+            loops += 1;
+        }
+        for _ in 0..80 {
+            if (self.read_status(TXBYTES)? & 0x7F) == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.strobe(SIDLE)?;
+        self.strobe(SFTX)?;
+        let _ = self.init_regs(self.cur_mod);
+        Ok(bits_bytes.len())
+    }
+
     fn power_down(&mut self) {
         let _ = self.strobe(SIDLE);
         let _ = self.strobe(SPWD);
@@ -551,6 +642,11 @@ impl SubRadio for MockCc1101 {
     ) -> io::Result<BurstCapture> {
         thread::sleep(Duration::from_millis(220));
         self.capture_burst(freq_hz, rssi_dbm, m)
+    }
+
+    fn tx_raw_ook(&mut self, _freq_hz: u32, pulses_us: &[i32]) -> io::Result<usize> {
+        thread::sleep(Duration::from_millis(120));
+        Ok(pulses_us.len())
     }
 
     fn power_down(&mut self) {}

@@ -247,6 +247,65 @@ impl CapStore {
         (self.captures_dir.join(&fname), fname)
     }
 
+    pub fn list_sub_captures(&self) -> Vec<(String, u32, usize)> {
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir(&self.captures_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("sub")
+                    && let Some(name) = p.file_name().and_then(|s| s.to_str())
+                {
+                    let (fhz, cnt) = self.peek_sub_meta(&p);
+                    out.push((name.to_string(), fhz, cnt));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out
+    }
+
+    fn peek_sub_meta(&self, path: &Path) -> (u32, usize) {
+        let mut fhz = 433_920_000u32;
+        let mut cnt = 0usize;
+        if let Ok(txt) = fs::read_to_string(path) {
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("Frequency:") {
+                    if let Ok(v) = rest.trim().parse::<u32>() {
+                        fhz = v;
+                    }
+                } else if let Some(rest) = line.strip_prefix("RAW_Data:") {
+                    cnt += rest.split_whitespace().count();
+                }
+            }
+        }
+        (fhz, cnt)
+    }
+
+    pub fn load_sub_capture(&self, filename: &str) -> Option<(u32, Vec<i32>)> {
+        let path = self.captures_dir.join(filename);
+        let txt = fs::read_to_string(path).ok()?;
+        let mut fhz = 433_920_000u32;
+        let mut pulses = Vec::new();
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("Frequency:") {
+                if let Ok(v) = rest.trim().parse::<u32>() {
+                    fhz = v;
+                }
+            } else if let Some(rest) = line.strip_prefix("RAW_Data:") {
+                for tok in rest.split_whitespace() {
+                    if let Ok(v) = tok.parse::<i32>() {
+                        pulses.push(v);
+                    }
+                }
+            }
+        }
+        if pulses.is_empty() {
+            None
+        } else {
+            Some((fhz, pulses))
+        }
+    }
+
     /// Append a captured RAW burst to a Flipper-compatible `.sub` file (`RAW_Data: +350 -1050 ...`).
     pub fn append_sub_capture(
         &self,
