@@ -7,6 +7,7 @@ use crate::st25r3916::{
     open_nfc_reader,
 };
 use crate::store::CapStore;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -26,6 +27,7 @@ pub enum CapStatus {
     Scanning,
     Burst,
     Holding,
+    DeepCapture,
     NfcPolling,
     TagFound,
     NfcWriting,
@@ -58,6 +60,13 @@ pub struct CapTelemetry {
     pub learned_count: usize,
     pub nfc_count: usize,
     pub sweep_count: u32,
+    pub deep_active: bool,
+    pub deep_narrow_bw: bool,
+    pub deep_elapsed_s: u32,
+    pub deep_max_s: u32,
+    pub deep_bursts: u32,
+    pub deep_pulses: u32,
+    pub deep_file: String,
     pub status_line: String,
 }
 
@@ -87,6 +96,13 @@ impl CapTelemetry {
             learned_count: 0,
             nfc_count: 0,
             sweep_count: 0,
+            deep_active: false,
+            deep_narrow_bw: false,
+            deep_elapsed_s: 0,
+            deep_max_s: 120,
+            deep_bursts: 0,
+            deep_pulses: 0,
+            deep_file: String::new(),
             status_line: "Initializing Cap SPI…".into(),
         }
     }
@@ -112,11 +128,30 @@ pub enum CapCmd {
     TuneSub(u32),
     StepSub(i32),
     SetThreshold(i32),
+    StartDeepCapture {
+        freq_hz: u32,
+        duration_secs: u32,
+        narrow_bw: bool,
+    },
+    StopDeepCapture,
+    SetDeepNarrowBw(bool),
     NfcStartOp(NfcOpRequest, String),
     NfcStartEmulate(EmulateProfile),
     NfcCancelOp,
     Reconnect(bool),
     Stop,
+}
+
+struct DeepSession {
+    freq_hz: u32,
+    narrow_bw: bool,
+    max_secs: u32,
+    started_at: Instant,
+    file_path: PathBuf,
+    file_name: String,
+    bursts: u32,
+    pulses: u32,
+    configured: bool,
 }
 
 enum NfcTask {
@@ -187,6 +222,7 @@ fn worker_main(
 ) {
     let mut sub: Option<Box<dyn SubRadio>> = None;
     let mut nfc: Option<Box<dyn NfcReader>> = None;
+    let mut deep: Option<DeepSession> = None;
     let mut nfc_task = NfcTask::Poll;
     let mut status;
     let mut chip_info = String::new();
@@ -206,6 +242,7 @@ fn worker_main(
     let publish = |shared: &Arc<Mutex<CapTelemetry>>,
                    store: &Arc<Mutex<CapStore>>,
                    cfg: &CapConfig,
+                   deep: &Option<DeepSession>,
                    nfc_task: &NfcTask,
                    status: CapStatus,
                    rssi_dbm: f32,
@@ -261,6 +298,17 @@ fn worker_main(
             g.learned_count = learned_count;
             g.nfc_count = nfc_count;
             g.sweep_count = sweep_count;
+            if let Some(d) = deep {
+                g.deep_active = true;
+                g.deep_narrow_bw = d.narrow_bw;
+                g.deep_elapsed_s = d.started_at.elapsed().as_secs() as u32;
+                g.deep_max_s = d.max_secs;
+                g.deep_bursts = d.bursts;
+                g.deep_pulses = d.pulses;
+                g.deep_file = d.file_name.clone();
+            } else {
+                g.deep_active = false;
+            }
             g.status_line = status_line.to_string();
         }
     };
@@ -278,6 +326,7 @@ fn worker_main(
                         }
                         sub = None;
                         nfc = None;
+                        deep = None;
                         nfc_task = NfcTask::Poll;
                         emu_status = None;
                         cfg.mode = m;
@@ -287,6 +336,11 @@ fn worker_main(
                 }
                 CapCmd::SetScanning(on) => {
                     cfg.scanning = on;
+                    if deep.take().is_some()
+                        && let Some(r) = sub.as_mut()
+                    {
+                        let _ = r.set_deep_mode(false, false, cfg.sub_mod);
+                    }
                     if !on && !matches!(nfc_task, NfcTask::Poll) {
                         if let Some(r) = nfc.as_mut() {
                             r.field_off();
@@ -307,7 +361,9 @@ fn worker_main(
                 }
                 CapCmd::SetSubMod(m) => {
                     cfg.sub_mod = m;
-                    if let Some(r) = sub.as_mut() {
+                    if let Some(d) = deep.as_mut() {
+                        d.configured = false;
+                    } else if let Some(r) = sub.as_mut() {
                         let _ = r.set_modulation(m);
                     }
                 }
@@ -330,6 +386,58 @@ fn worker_main(
                 }
                 CapCmd::SetThreshold(db) => {
                     cfg.threshold_db = db.clamp(6, 36);
+                }
+                CapCmd::StartDeepCapture {
+                    freq_hz,
+                    duration_secs,
+                    narrow_bw,
+                } => {
+                    if cfg.mode != CapMode::SubGhz {
+                        if let Some(r) = nfc.as_mut() {
+                            r.field_off();
+                        }
+                        nfc = None;
+                        nfc_task = NfcTask::Poll;
+                        emu_status = None;
+                        cfg.mode = CapMode::SubGhz;
+                        needs_open = true;
+                    }
+                    cfg.freq_hz = freq_hz;
+                    cfg.scanning = false;
+                    spectrum.fill(0);
+                    let (file_path, file_name) = store
+                        .lock()
+                        .map(|s| s.new_sub_capture_path(freq_hz))
+                        .unwrap_or_else(|_| (PathBuf::from("capture.sub"), "capture.sub".into()));
+                    deep = Some(DeepSession {
+                        freq_hz,
+                        narrow_bw,
+                        max_secs: duration_secs.clamp(15, 600),
+                        started_at: Instant::now(),
+                        file_path,
+                        file_name: file_name.clone(),
+                        bursts: 0,
+                        pulses: 0,
+                        configured: false,
+                    });
+                    status_line = format!("Deep Capture locked ({file_name})");
+                }
+                CapCmd::StopDeepCapture => {
+                    if let Some(d) = deep.take() {
+                        if let Some(r) = sub.as_mut() {
+                            let _ = r.set_deep_mode(false, false, cfg.sub_mod);
+                        }
+                        status_line = format!(
+                            "Saved {} ({} bursts, {}p)",
+                            d.file_name, d.bursts, d.pulses
+                        );
+                    }
+                }
+                CapCmd::SetDeepNarrowBw(narrow) => {
+                    if let Some(d) = deep.as_mut() {
+                        d.narrow_bw = narrow;
+                        d.configured = false;
+                    }
                 }
                 CapCmd::NfcStartOp(op, label) => {
                     if cfg.mode != CapMode::Nfc {
@@ -412,7 +520,7 @@ fn worker_main(
                         status = CapStatus::NoCap;
                         status_line = e.to_string();
                         publish(
-                            &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                            &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
                             &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
                             &chip_info, sweep_count, &status_line, &mut last_save,
                         );
@@ -442,7 +550,7 @@ fn worker_main(
                         status = CapStatus::NoCap;
                         status_line = e.to_string();
                         publish(
-                            &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                            &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
                             &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
                             &chip_info, sweep_count, &status_line, &mut last_save,
                         );
@@ -471,7 +579,85 @@ fn worker_main(
                     continue;
                 };
                 let band = &SUB_BANDS[cfg.band_idx];
-                if cfg.scanning {
+                if let Some(mut sess) = deep.take() {
+                    // Dedicated high-res 50us/bit Deep Capture on locked frequency!
+                    if !sess.configured {
+                        if radio
+                            .set_deep_mode(true, sess.narrow_bw, cfg.sub_mod)
+                            .is_err()
+                            || radio.set_freq(sess.freq_hz).is_err()
+                        {
+                            sub = None;
+                            needs_open = true;
+                            deep = Some(sess);
+                            continue;
+                        }
+                        sess.configured = true;
+                    }
+                    let dbm = radio.read_rssi_dbm().unwrap_or(-110.0);
+                    rssi_dbm = dbm;
+                    // Slowly adapt noise floor when quiet
+                    if dbm < noise_dbm + 4.0 {
+                        noise_dbm = noise_dbm * 0.92 + dbm * 0.08;
+                    }
+                    spectrum.copy_within(1..SPECTRUM_BINS, 0);
+                    let norm = ((dbm - (noise_dbm - 2.0)) / 50.0).clamp(0.0, 1.0);
+                    spectrum[SPECTRUM_BINS - 1] = (norm * 100.0) as u8;
+
+                    let elapsed = sess.started_at.elapsed().as_secs() as u32;
+                    if dbm - noise_dbm >= cfg.threshold_db as f32 {
+                        status = CapStatus::Burst;
+                        if let Ok(burst) = radio.capture_deep_burst(
+                            sess.freq_hz,
+                            dbm,
+                            noise_dbm,
+                            cfg.threshold_db,
+                            cfg.sub_mod,
+                        ) {
+                            if !burst.raw_pulses_us.is_empty() && burst.pulses >= 6 {
+                                sess.bursts = sess.bursts.saturating_add(1);
+                                sess.pulses = sess.pulses.saturating_add(burst.pulses);
+                                if let Ok(mut st) = store.lock() {
+                                    st.active_zone.record_burst(band.id, &burst);
+                                    st.log_burst_event(band.id, &burst);
+                                    st.append_sub_capture(
+                                        &sess.file_path,
+                                        sess.freq_hz,
+                                        cfg.sub_mod == SubMod::Fsk2,
+                                        sess.narrow_bw,
+                                        &burst,
+                                    );
+                                }
+                                status_line = format!(
+                                    "REC #{}: {} · {}",
+                                    sess.bursts, burst.proto_hint, burst.detail
+                                );
+                                last_burst = Some(burst);
+                            }
+                        }
+                    } else {
+                        status = CapStatus::DeepCapture;
+                        let rem = sess.max_secs.saturating_sub(elapsed);
+                        let bw_s = if sess.narrow_bw { "116k" } else { "203k" };
+                        status_line = format!(
+                            "REC {rem}s · {} bursts · 50us/{bw_s} · {:.0}dBm",
+                            sess.bursts, dbm
+                        );
+                    }
+
+                    if elapsed >= sess.max_secs {
+                        let _ = radio.set_deep_mode(false, false, cfg.sub_mod);
+                        status = CapStatus::Holding;
+                        status_line = format!(
+                            "Done: {} ({} bursts, {}p)",
+                            sess.file_name, sess.bursts, sess.pulses
+                        );
+                        // session ends cleanly
+                    } else {
+                        deep = Some(sess);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                } else if cfg.scanning {
                     let span = band.end_hz.saturating_sub(band.start_hz).max(1);
                     let mut vals = [-110.0f32; SPECTRUM_BINS];
                     let mut best_rssi = -130.0f32;
@@ -584,7 +770,7 @@ fn worker_main(
                 }
 
                 publish(
-                    &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm, &spectrum,
+                    &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm, &spectrum,
                     &last_burst, &last_tag, &last_op_result, &emu_status, &chip_info, sweep_count,
                     &status_line, &mut last_save,
                 );
@@ -627,7 +813,7 @@ fn worker_main(
                             }
                         }
                         publish(
-                            &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                            &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
                             &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
                             &chip_info, sweep_count, &status_line, &mut last_save,
                         );
@@ -671,7 +857,7 @@ fn worker_main(
                             }
                         }
                         publish(
-                            &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                            &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
                             &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
                             &chip_info, sweep_count, &status_line, &mut last_save,
                         );
@@ -711,7 +897,7 @@ fn worker_main(
                                 }
                             }
                             publish(
-                                &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                                &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
                                 &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
                                 &chip_info, sweep_count, &status_line, &mut last_save,
                             );
@@ -721,7 +907,7 @@ fn worker_main(
                             status = CapStatus::Holding;
                             status_line = "NFC paused · press 6 to poll".into();
                             publish(
-                                &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm,
+                                &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm,
                                 &spectrum, &last_burst, &last_tag, &last_op_result, &emu_status,
                                 &chip_info, sweep_count, &status_line, &mut last_save,
                             );
@@ -748,7 +934,7 @@ fn worker_main(
     status = CapStatus::Paused;
     status_line = "Paused (Cap powered down)".into();
     publish(
-        &shared, &store, &cfg, &nfc_task, status, rssi_dbm, noise_dbm, &spectrum, &last_burst,
+        &shared, &store, &cfg, &deep, &nfc_task, status, rssi_dbm, noise_dbm, &spectrum, &last_burst,
         &last_tag, &last_op_result, &emu_status, &chip_info, sweep_count, &status_line,
         &mut last_save,
     );

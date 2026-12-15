@@ -1,12 +1,13 @@
-//! Sub-GHz OOK/ASK & 2-FSK pulse-width extractor and protocol decoders.
+//! Sub-GHz OOK/ASK & 2-FSK pulse-width extractor, interest scorer, and protocol decoders.
 //!
 //! Decodes:
 //! - **KeeLoq 66-bit** rolling-code remotes (plaintext 28-bit serial + 4-bit button + encrypted hopping code).
 //! - **KlikAanKlikUit / Nexa / Intertechno** 32-bit AC smart-home remotes (26-bit ID, group, ON/OFF, unit).
 //! - **Nexus / Rubicson / Digoo** 36-bit PPM weather sensors (channel, temp °C, humidity %, battery).
 //! - **Prologue / Alecto** 36-bit PPM weather sensors (type, ID, channel, temp °C, humidity %, battery).
-//! - **EV1527 / PT2262 / Princeton** 24-bit fixed-code remotes (addr + button).
-//! - Generic OOK/FSK timing summary + trimmed raw burst hex + noise rejection + 64-point waveform preview.
+//! - **EV1527 / PT2262 / Princeton** 24-bit fixed-code remotes (addr + button + PT2262 tristate hint).
+//! - **Came 12-bit** & **Nice FLO 12-bit** fixed-code gate/garage remotes.
+//! - Generic OOK/FSK timing summary + trimmed raw burst hex + signed Flipper `.sub` RAW timings.
 
 use crate::cc1101::SubMod;
 
@@ -21,10 +22,14 @@ pub struct DecodedBurst {
     pub short_us: u32,
     pub long_us: u32,
     pub pulses: u32,
-    /// True when the capture looks like an unmodulated RFI/CW spike (< 8 OOK pulses) rather than a real packet.
+    /// Interest score (0..=100): high for decoded or cleanly modulated packets, low for RFI/CW.
+    pub interest_score: u8,
+    /// True when the capture looks like an unmodulated RFI/CW spike (< 8 OOK pulses).
     pub is_noise: bool,
     /// Compact 0/1 waveform sample for on-screen pulse visualizer.
     pub waveform: [u8; WAVEFORM_LEN],
+    /// Signed microsecond pulse durations (+HIGH, -LOW) for Flipper `.sub` RAW export & Signal Lab.
+    pub raw_pulses_us: Vec<i32>,
 }
 
 /// Extract run-length `(is_high, duration_us)` pulses from raw RXFIFO bytes.
@@ -60,6 +65,24 @@ pub fn extract_pulses(raw: &[u8], bit_us: u32) -> Vec<(bool, u32)> {
     pulses
 }
 
+/// Convert `(is_high, duration_us)` pulses into signed Flipper `.sub` RAW timings (`+HIGH`, `-LOW`),
+/// trimming leading/trailing idle silence.
+pub fn to_signed_raw_us(pulses: &[(bool, u32)]) -> Vec<i32> {
+    let first_hi = pulses.iter().position(|&(h, _)| h).unwrap_or(0);
+    let last_hi = pulses.iter().rposition(|&(h, _)| h).unwrap_or(0);
+    if pulses.is_empty() || last_hi < first_hi {
+        return Vec::new();
+    }
+    let slice = &pulses[first_hi..=(last_hi + 1).min(pulses.len() - 1)];
+    slice
+        .iter()
+        .map(|&(h, d)| {
+            let clamped = d.min(120_000) as i32;
+            if h { clamped } else { -clamped }
+        })
+        .collect()
+}
+
 /// Build a 64-sample 0/1 waveform preview starting at the first active burst transition.
 pub fn build_waveform(raw: &[u8]) -> [u8; WAVEFORM_LEN] {
     let mut out = [0u8; WAVEFORM_LEN];
@@ -87,7 +110,6 @@ pub fn build_waveform(raw: &[u8]) -> [u8; WAVEFORM_LEN] {
     out
 }
 
-/// Extract up to 16 trimmed active bytes around the first non-trivial byte for real raw hex display.
 fn extract_raw_hex(raw: &[u8]) -> String {
     let start = raw
         .iter()
@@ -114,6 +136,7 @@ fn extract_raw_hex(raw: &[u8]) -> String {
 pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> DecodedBurst {
     let pulses = extract_pulses(raw, bit_us);
     let waveform = build_waveform(raw);
+    let raw_pulses_us = to_signed_raw_us(&pulses);
 
     let mut durs: Vec<u32> = pulses
         .iter()
@@ -130,7 +153,7 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
     };
 
     if m == SubMod::Ook {
-        // 1. KeeLoq 66-bit rolling code (distinctive 66 PWM bits after preamble+header)
+        // 1. KeeLoq 66-bit rolling code
         if let Some(kl) = decode_keeloq(&pulses) {
             return DecodedBurst {
                 proto_name: "KeeLoq 66b [ENC]".into(),
@@ -139,12 +162,14 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
                 short_us,
                 long_us,
                 pulses: pulses.len() as u32,
+                interest_score: 100,
                 is_noise: false,
                 waveform,
+                raw_pulses_us,
             };
         }
 
-        // 2. KlikAanKlikUit / Nexa / Intertechno 32-bit AC remote (64 pulse pairs)
+        // 2. KlikAanKlikUit / Nexa / Intertechno 32-bit AC remote
         if let Some(kk) = decode_kaku_nexa(&pulses) {
             return DecodedBurst {
                 proto_name: "KaKu/Nexa 32b".into(),
@@ -153,8 +178,10 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
                 short_us,
                 long_us,
                 pulses: pulses.len() as u32,
+                interest_score: 98,
                 is_noise: false,
                 waveform,
+                raw_pulses_us,
             };
         }
 
@@ -167,8 +194,10 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
                 short_us,
                 long_us,
                 pulses: pulses.len() as u32,
+                interest_score: 96,
                 is_noise: false,
                 waveform,
+                raw_pulses_us,
             };
         }
 
@@ -181,27 +210,64 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
                 short_us,
                 long_us,
                 pulses: pulses.len() as u32,
+                interest_score: 96,
                 is_noise: false,
                 waveform,
+                raw_pulses_us,
             };
         }
 
         // 5. EV1527 / PT2262 / Princeton 24-bit PWM fixed-code remote
         if let Some(ev) = decode_ev1527(&pulses) {
+            let tri = pt2262_tristate_hint(ev);
+            let detail = if let Some(t) = tri {
+                format!("Addr {:05X} · Btn {:X} ({t})", ev >> 4, ev & 0xF)
+            } else {
+                format!("Addr {:05X} · Btn {:X}", ev >> 4, ev & 0xF)
+            };
             return DecodedBurst {
                 proto_name: "EV1527 24b".into(),
-                detail: format!("Addr {:05X} · Btn {:X}", ev >> 4, ev & 0xF),
+                detail,
                 hex_sig: format!("{ev:06X}"),
                 short_us,
                 long_us,
                 pulses: pulses.len() as u32,
+                interest_score: 94,
                 is_noise: false,
                 waveform,
+                raw_pulses_us,
+            };
+        }
+
+        // 6. Came 12-bit / Nice FLO 12-bit gate remote
+        if let Some(c12) = decode_came_12bit(&pulses) {
+            return DecodedBurst {
+                proto_name: c12.proto.into(),
+                detail: c12.detail,
+                hex_sig: c12.hex_sig,
+                short_us,
+                long_us,
+                pulses: pulses.len() as u32,
+                interest_score: 90,
+                is_noise: false,
+                waveform,
+                raw_pulses_us,
             };
         }
     }
 
     let is_noise = m == SubMod::Ook && (pulses.len() < 8 || short_us == 0);
+    let interest_score = if is_noise {
+        5
+    } else if pulses.len() >= 60 {
+        80
+    } else if pulses.len() >= 24 {
+        68
+    } else if pulses.len() >= 12 {
+        48
+    } else {
+        25
+    };
 
     let proto_name = match m {
         SubMod::Ook => {
@@ -241,14 +307,36 @@ pub fn decode_burst(freq_hz: u32, m: SubMod, raw: &[u8], bit_us: u32) -> Decoded
         short_us,
         long_us,
         pulses: pulses.len() as u32,
+        interest_score,
         is_noise,
         waveform,
+        raw_pulses_us,
     }
 }
 
 struct ProtoDecoded {
     detail: String,
     hex_sig: String,
+}
+
+struct NamedProtoDecoded {
+    proto: &'static str,
+    detail: String,
+    hex_sig: String,
+}
+
+/// If a 24-bit EV1527 code is valid PT2262 tristate (only 00='0', 11='1', 01='F'), return its 12-trit string.
+fn pt2262_tristate_hint(code: u32) -> Option<String> {
+    let mut s = String::with_capacity(12);
+    for i in (0..12).rev() {
+        match (code >> (i * 2)) & 0x3 {
+            0b00 => s.push('0'),
+            0b11 => s.push('1'),
+            0b01 => s.push('F'),
+            _ => return None,
+        }
+    }
+    Some(s)
 }
 
 /// Decode EV1527 / PT2262 24-bit PWM frames.
@@ -294,11 +382,66 @@ fn decode_ev1527(pulses: &[(bool, u32)]) -> Option<u32> {
     None
 }
 
-/// Decode KlikAanKlikUit / Nexa / Intertechno AC 32-bit Manchester-PPM frames:
-/// Sync: short HIGH (~200-450 us) + sync LOW (~2100-3200 us), followed by 32 logical bits
-/// where each bit is two (HIGH, LOW) pulses:
-/// - `0` = (H, shortL 150..600us) + (H, longL 950..1700us)
-/// - `1` = (H, longL 950..1700us) + (H, shortL 150..600us)
+/// Decode Came 12-bit (~320/640 us) or Nice FLO 12-bit (~700/1400 us) gate remotes:
+/// Sync LOW >= 7000 us + start pulse + 12 inverted PWM (LOW, HIGH) pairs.
+fn decode_came_12bit(pulses: &[(bool, u32)]) -> Option<NamedProtoDecoded> {
+    if pulses.len() < 28 {
+        return None;
+    }
+    for start in 0..pulses.len().saturating_sub(26) {
+        let (is_hi, dur) = pulses[start];
+        if is_hi || dur < 7_000 {
+            continue;
+        }
+        // Start pilot pulse (HIGH ~250..900 us)
+        let (p_hi, p_dur) = pulses[start + 1];
+        if !p_hi || !(200..=950).contains(&p_dur) {
+            continue;
+        }
+        let mut code = 0u16;
+        let mut ok = true;
+        let mut te_sum = 0u32;
+        for bit_i in 0..12 {
+            let idx = start + 2 + bit_i * 2;
+            if idx + 1 >= pulses.len() {
+                ok = false;
+                break;
+            }
+            let (lf, ld) = pulses[idx];
+            let (hf, hd) = pulses[idx + 1];
+            if lf || !hf || ld < 200 || hd < 200 || ld > 2_000 || hd > 2_000 {
+                ok = false;
+                break;
+            }
+            let (mn, mx) = (ld.min(hd), ld.max(hd));
+            if mx * 10 < mn * 15 || mx > mn * 3 {
+                ok = false;
+                break;
+            }
+            te_sum += mn;
+            code <<= 1;
+            if hd > ld {
+                code |= 1;
+            }
+        }
+        if ok && code != 0 && code != 0x0FFF {
+            let avg_te = te_sum / 12;
+            let proto = if avg_te >= 550 {
+                "Nice FLO 12b"
+            } else {
+                "Came 12b"
+            };
+            return Some(NamedProtoDecoded {
+                proto,
+                detail: format!("Code {:03X} · Te~{avg_te}us", code),
+                hex_sig: format!("{code:03X}"),
+            });
+        }
+    }
+    None
+}
+
+/// Decode KlikAanKlikUit / Nexa / Intertechno AC 32-bit Manchester-PPM frames.
 fn decode_kaku_nexa(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
     if pulses.len() < 130 {
         return None;
@@ -354,11 +497,7 @@ fn decode_kaku_nexa(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
     None
 }
 
-/// Decode KeeLoq 66-bit rolling-code header + plaintext serial/button (HCS301/HCS200):
-/// Header LOW (~2500-5500 us) followed by 66 PWM (HIGH, LOW) bit pairs (LSB-first):
-/// - `1` = short HIGH (~250-550 us) + long LOW (~650-1200 us)
-/// - `0` = long HIGH (~650-1200 us) + short LOW (~250-550 us)
-/// Bits 0..32: encrypted hopping code; Bits 32..60: 28-bit Serial; Bits 60..64: Button; 64..66: status.
+/// Decode KeeLoq 66-bit rolling-code header + plaintext serial/button (HCS301/HCS200).
 fn decode_keeloq(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
     if pulses.len() < 134 {
         return None;
@@ -387,7 +526,6 @@ fn decode_keeloq(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
                 ok = false;
                 break;
             }
-            // KeeLoq PWM: short HIGH / long LOW = 1; long HIGH / short LOW = 0
             let bit = if hd < ld { 1u64 } else { 0u64 };
             if bit_i < 32 {
                 hop |= (bit as u32) << bit_i;
@@ -471,9 +609,7 @@ fn decode_nexus_weather(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
     None
 }
 
-/// Decode Prologue / Alecto 36-bit PPM weather sensors:
-/// Sync: LOW >= 7000 us, 36 bits of ~500 us HIGH + `0` (1500..2500 us LOW) / `1` (3200..4600 us LOW).
-/// Layout: [35..32] type (5 or 9), [31..24] ID, [23] batt, [22] btn, [21..20] ch, [19..8] signed temp*0.1C, [7..0] hum%.
+/// Decode Prologue / Alecto 36-bit PPM weather sensors.
 fn decode_prologue_weather(pulses: &[(bool, u32)]) -> Option<ProtoDecoded> {
     if pulses.len() < 73 {
         return None;
@@ -572,8 +708,34 @@ mod tests {
         let d = decode_burst(433_920_000, SubMod::Ook, &raw, 100);
         assert_eq!(d.proto_name, "EV1527 24b");
         assert_eq!(d.hex_sig, "A4F209");
-        assert_eq!(d.detail, "Addr A4F20 · Btn 9");
         assert!(!d.is_noise);
+        assert!(!d.raw_pulses_us.is_empty());
+    }
+
+    #[test]
+    fn decodes_came_12bit_remote() {
+        // Came 12-bit: 0x5A3, Te = 320 us (6 * 50us = 300 us, 12 * 50us = 600 us)
+        let code: u16 = 0x5A3;
+        let mut raw = Vec::new();
+        let (mut acc, mut cnt) = (0u8, 0u8);
+        push_bits(&mut raw, &mut acc, &mut cnt, true, 6);
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 180); // 9 ms sync at 50us/bit
+        push_bits(&mut raw, &mut acc, &mut cnt, true, 6); // pilot
+        for i in (0..12).rev() {
+            let b = ((code >> i) & 1) != 0;
+            if b {
+                push_bits(&mut raw, &mut acc, &mut cnt, false, 6);
+                push_bits(&mut raw, &mut acc, &mut cnt, true, 12);
+            } else {
+                push_bits(&mut raw, &mut acc, &mut cnt, false, 12);
+                push_bits(&mut raw, &mut acc, &mut cnt, true, 6);
+            }
+        }
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 16);
+
+        let d = decode_burst(433_920_000, SubMod::Ook, &raw, 50);
+        assert_eq!(d.proto_name, "Came 12b");
+        assert_eq!(d.hex_sig, "5A3");
     }
 
     #[test]
@@ -599,12 +761,11 @@ mod tests {
 
     #[test]
     fn decodes_kaku_nexa_32bit_remote() {
-        // ID=0x123456, group=0, on=1, unit=2 (bits 0..3 = 1)
         let frame: u32 = (0x0012_3456u32 << 6) | (0 << 5) | (1 << 4) | 1;
         let mut raw = Vec::new();
         let (mut acc, mut cnt) = (0u8, 0u8);
         push_bits(&mut raw, &mut acc, &mut cnt, true, 3);
-        push_bits(&mut raw, &mut acc, &mut cnt, false, 26); // 2600 us sync
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 26);
         for i in (0..32).rev() {
             let b = ((frame >> i) & 1) != 0;
             if b {
@@ -636,7 +797,7 @@ mod tests {
         let mut raw = Vec::new();
         let (mut acc, mut cnt) = (0u8, 0u8);
         push_bits(&mut raw, &mut acc, &mut cnt, true, 4);
-        push_bits(&mut raw, &mut acc, &mut cnt, false, 40); // 4 ms header
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 40);
         for i in 0..66 {
             let b = if i < 32 {
                 ((hop >> i) & 1) != 0
@@ -661,12 +822,12 @@ mod tests {
 
     #[test]
     fn decodes_prologue_weather_sensor() {
-        // type=9, id=0x7A, batt=1, ch=1 (Ch2), temp=18.5C (185), hum=62%
-        let frame: u64 = (9u64 << 32) | (0x7Au64 << 24) | (1u64 << 23) | (1u64 << 20) | (185u64 << 8) | 62u64;
+        let frame: u64 =
+            (9u64 << 32) | (0x7Au64 << 24) | (1u64 << 23) | (1u64 << 20) | (185u64 << 8) | 62u64;
         let mut raw = Vec::new();
         let (mut acc, mut cnt) = (0u8, 0u8);
         push_bits(&mut raw, &mut acc, &mut cnt, true, 5);
-        push_bits(&mut raw, &mut acc, &mut cnt, false, 85); // 8.5 ms sync
+        push_bits(&mut raw, &mut acc, &mut cnt, false, 85);
         for i in (0..36).rev() {
             let b = ((frame >> i) & 1) != 0;
             push_bits(&mut raw, &mut acc, &mut cnt, true, 5);

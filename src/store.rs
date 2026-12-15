@@ -150,6 +150,7 @@ impl SavedNfcTag {
 
 pub struct CapStore {
     zones_dir: PathBuf,
+    captures_dir: PathBuf,
     nfc_path: PathBuf,
     events_path: PathBuf,
     last_event_ts: BTreeMap<(String, u32), u64>,
@@ -161,9 +162,11 @@ pub struct CapStore {
 impl CapStore {
     pub fn open(data_dir: &Path, zone_id: &str) -> Self {
         let zones_dir = data_dir.join("zones");
+        let captures_dir = data_dir.join("captures");
         let nfc_path = data_dir.join("nfc_tags.tsv");
         let events_path = data_dir.join("burst_events.tsv");
         let _ = fs::create_dir_all(&zones_dir);
+        let _ = fs::create_dir_all(&captures_dir);
 
         // One-time migration from legacy `capseek` data folder if present and current is empty.
         Self::migrate_legacy_capseek(data_dir, &zones_dir, &nfc_path);
@@ -177,12 +180,66 @@ impl CapStore {
         let nfc_tags = Self::load_nfc_file(&nfc_path);
         Self {
             zones_dir,
+            captures_dir,
             nfc_path,
             events_path,
             last_event_ts: BTreeMap::new(),
             active_zone,
             zones,
             nfc_tags,
+        }
+    }
+
+    /// Create a new Flipper-compatible SubGhz RAW `.sub` capture file path for Deep Capture.
+    pub fn new_sub_capture_path(&self, freq_hz: u32) -> (PathBuf, String) {
+        let now = unix_now();
+        let mhz = freq_hz / 1_000_000;
+        let khz = (freq_hz % 1_000_000) / 1_000;
+        let fname = format!("{mhz}_{khz:03}MHz_{now}.sub");
+        (self.captures_dir.join(&fname), fname)
+    }
+
+    /// Append a captured RAW burst to a Flipper-compatible `.sub` file (`RAW_Data: +350 -1050 ...`).
+    pub fn append_sub_capture(
+        &self,
+        path: &Path,
+        freq_hz: u32,
+        is_fsk: bool,
+        narrow_bw: bool,
+        burst: &BurstCapture,
+    ) {
+        if burst.raw_pulses_us.is_empty() {
+            return;
+        }
+        let need_hdr = !path.exists();
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            if need_hdr {
+                let preset = match (is_fsk, narrow_bw) {
+                    (false, true) => "FuriHalSubGhzPresetOok270Async",
+                    (false, false) => "FuriHalSubGhzPresetOok650Async",
+                    (true, _) => "FuriHalSubGhzPreset2FSKDev238Async",
+                };
+                let _ = writeln!(f, "Filetype: Flipper SubGhz RAW File");
+                let _ = writeln!(f, "Version: 1");
+                let _ = writeln!(f, "Frequency: {freq_hz}");
+                let _ = writeln!(f, "Preset: {preset}");
+                let _ = writeln!(f, "Protocol: RAW");
+            }
+            let now = unix_now();
+            let _ = writeln!(
+                f,
+                "# ts={} rssi={:.1} proto={} hex={} detail={}",
+                now,
+                burst.rssi_dbm,
+                san(&burst.proto_hint),
+                san(&burst.hex_sig),
+                san(&burst.detail)
+            );
+            for chunk in burst.raw_pulses_us.chunks(128) {
+                let line: Vec<String> = chunk.iter().map(|v| v.to_string()).collect();
+                let _ = writeln!(f, "RAW_Data: {}", line.join(" "));
+            }
         }
     }
 

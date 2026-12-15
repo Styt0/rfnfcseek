@@ -143,16 +143,27 @@ pub struct BurstCapture {
     pub short_us: u32,
     pub long_us: u32,
     pub pulses: u32,
+    pub interest_score: u8,
     pub is_noise: bool,
     pub waveform: [u8; WAVEFORM_LEN],
+    pub raw_pulses_us: Vec<i32>,
 }
 
 pub trait SubRadio: Send {
     fn info(&self) -> String;
     fn set_modulation(&mut self, m: SubMod) -> io::Result<()>;
+    fn set_deep_mode(&mut self, enable: bool, narrow_bw: bool, m: SubMod) -> io::Result<()>;
     fn set_freq(&mut self, hz: u32) -> io::Result<()>;
     fn read_rssi_dbm(&mut self) -> io::Result<f32>;
     fn capture_burst(&mut self, freq_hz: u32, rssi_dbm: f32, m: SubMod) -> io::Result<BurstCapture>;
+    fn capture_deep_burst(
+        &mut self,
+        freq_hz: u32,
+        rssi_dbm: f32,
+        noise_dbm: f32,
+        thresh_db: i32,
+        m: SubMod,
+    ) -> io::Result<BurstCapture>;
     fn power_down(&mut self);
 }
 
@@ -281,6 +292,17 @@ impl SubRadio for HwCc1101 {
         Ok(())
     }
 
+    fn set_deep_mode(&mut self, enable: bool, narrow_bw: bool, m: SubMod) -> io::Result<()> {
+        self.init_regs(m)?;
+        if enable {
+            // 20 kbps (~50 us/bit) for crisp multi-frame RAW .sub pulse capture.
+            // MDMCFG4: 0xB9 = 116 kHz narrow BW, DRATE_E=9; 0x89 = 203 kHz BW, DRATE_E=9.
+            self.write_reg(MDMCFG4, if narrow_bw { 0xB9 } else { 0x89 })?;
+            self.write_reg(MDMCFG3, 0x93)?;
+        }
+        Ok(())
+    }
+
     fn set_freq(&mut self, hz: u32) -> io::Result<()> {
         self.strobe(SIDLE)?;
         // Switch GDO2 RF path for low (<600 MHz) vs high (>=600 MHz) matching network.
@@ -333,8 +355,78 @@ impl SubRadio for HwCc1101 {
             short_us: d.short_us,
             long_us: d.long_us,
             pulses: d.pulses,
+            interest_score: d.interest_score,
             is_noise: d.is_noise,
             waveform: d.waveform,
+            raw_pulses_us: d.raw_pulses_us,
+        })
+    }
+
+    fn capture_deep_burst(
+        &mut self,
+        freq_hz: u32,
+        rssi_dbm: f32,
+        noise_dbm: f32,
+        thresh_db: i32,
+        m: SubMod,
+    ) -> io::Result<BurstCapture> {
+        self.strobe(SIDLE)?;
+        self.strobe(SFRX)?;
+        self.strobe(SRX)?;
+
+        // Continuous high-res drain at 20 kbps (~50 us/bit = 2.5 KB/s) up to ~1.6 s while active!
+        let mut raw = Vec::with_capacity(4096);
+        let mut peak = rssi_dbm;
+        let mut quiet_ticks = 0u32;
+        let cutoff = noise_dbm + (thresh_db as f32 - 3.0).max(4.0);
+
+        for tick in 0..160 {
+            thread::sleep(Duration::from_millis(10));
+            let rxb = self.read_status(RXBYTES)?;
+            if (rxb & 0x80) != 0 {
+                // FIFO overflow -> reset cleanly and keep going
+                self.strobe(SIDLE)?;
+                self.strobe(SFRX)?;
+                self.strobe(SRX)?;
+                continue;
+            }
+            let avail = (rxb & 0x7F) as usize;
+            let n = avail.min(60);
+            if n > 0 {
+                let start = raw.len();
+                raw.resize(start + n, 0);
+                self.read_burst(RXFIFO, &mut raw[start..])?;
+            }
+            if let Ok(cur_r) = self.read_rssi_dbm() {
+                if cur_r > peak {
+                    peak = cur_r;
+                }
+                if cur_r >= cutoff {
+                    quiet_ticks = 0;
+                } else {
+                    quiet_ticks += 1;
+                }
+            }
+            // Wait at least 220 ms min, then stop after 150 ms of quiet (catches multi-frame repeats!)
+            if (tick >= 22 && quiet_ticks >= 15) || raw.len() >= 4096 {
+                break;
+            }
+        }
+
+        let d: DecodedBurst = decode_burst(freq_hz, m, &raw, 50);
+        Ok(BurstCapture {
+            freq_hz,
+            rssi_dbm: peak,
+            proto_hint: d.proto_name,
+            detail: d.detail,
+            hex_sig: d.hex_sig,
+            short_us: d.short_us,
+            long_us: d.long_us,
+            pulses: d.pulses,
+            interest_score: d.interest_score,
+            is_noise: d.is_noise,
+            waveform: d.waveform,
+            raw_pulses_us: d.raw_pulses_us,
         })
     }
 
@@ -382,6 +474,10 @@ impl SubRadio for MockCc1101 {
     }
 
     fn set_modulation(&mut self, _: SubMod) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_deep_mode(&mut self, _: bool, _: bool, _: SubMod) -> io::Result<()> {
         Ok(())
     }
 
@@ -438,9 +534,23 @@ impl SubRadio for MockCc1101 {
             short_us: s_us,
             long_us: l_us,
             pulses: p,
+            interest_score: 95,
             is_noise: false,
             waveform: wf,
+            raw_pulses_us: vec![350, -1050, 1050, -350, 350, -1050, 350, -9500],
         })
+    }
+
+    fn capture_deep_burst(
+        &mut self,
+        freq_hz: u32,
+        rssi_dbm: f32,
+        _noise_dbm: f32,
+        _thresh_db: i32,
+        m: SubMod,
+    ) -> io::Result<BurstCapture> {
+        thread::sleep(Duration::from_millis(220));
+        self.capture_burst(freq_hz, rssi_dbm, m)
     }
 
     fn power_down(&mut self) {}

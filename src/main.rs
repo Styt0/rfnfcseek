@@ -42,6 +42,9 @@ const CMD_SOURCE: u32 = 8;
 const CMD_RECONNECT: u32 = 9;
 const CMD_KEEP_AWAKE: u32 = 10;
 const CMD_INSPECT_BURST: u32 = 11;
+const CMD_DEEP_CAPTURE: u32 = 12;
+const CMD_DEEP_DURATION: u32 = 13;
+const CMD_DEEP_BW: u32 = 14;
 
 // NFC Suite commands on main page
 const CMD_NFC_WRITE_URI: u32 = 20;
@@ -56,6 +59,7 @@ const CMD_NFC_CANCEL: u32 = 27;
 // Sub-page commands
 const LOG_SKIP: u32 = 101;
 const LOG_CLEAR: u32 = 102;
+const LOG_DEEP_REC: u32 = 103;
 const NFC_RENAME: u32 = 201;
 const NFC_DELETE: u32 = 202;
 const DET_EMUL: u32 = 210;
@@ -69,6 +73,7 @@ const ZN_DELETE: u32 = 303;
 #[derive(Debug, Clone)]
 enum Pending {
     TuneSub(u32),
+    DeepCaptureSub(u32),
     ZoneChanged,
     NfcOp(NfcOpRequest, String),
     NfcEmulate(EmulateProfile),
@@ -88,6 +93,8 @@ struct RfNfcSeekPage {
     sub_mod: SubMod,
     freq_hz: u32,
     threshold_db: i32,
+    deep_duration_s: u32,
+    deep_narrow_bw: bool,
     use_demo: bool,
     keep_awake: bool,
     zone_id: String,
@@ -121,6 +128,8 @@ impl RfNfcSeekPage {
             sub_mod: b.default_mod,
             freq_hz: b.default_hz,
             threshold_db: 14,
+            deep_duration_s: 120,
+            deep_narrow_bw: false,
             use_demo: sim_mode,
             keep_awake: false,
             zone_id: "zone-1".into(),
@@ -228,6 +237,7 @@ impl Page for RfNfcSeekPage {
     fn status(&self) -> Option<(&str, Tone)> {
         match self.tel.status {
             CapStatus::Burst => Some(("BURST", Tone::Ok)),
+            CapStatus::DeepCapture => Some(("REC", Tone::Critical)),
             CapStatus::TagFound => Some(("TAG", Tone::Ok)),
             CapStatus::NfcEmulating => Some(("EMUL", Tone::Ok)),
             CapStatus::NfcWriting => Some(("WRITE", Tone::Warning)),
@@ -251,6 +261,8 @@ impl Page for RfNfcSeekPage {
         };
         let (scan_lbl, scan_cmd, scan_on) = if self.mode == CapMode::Nfc && self.nfc_busy() {
             ("Stop", CMD_NFC_CANCEL, true)
+        } else if self.mode == CapMode::SubGhz && self.tel.deep_active {
+            ("Stop", CMD_DEEP_CAPTURE, true)
         } else {
             let lbl = match self.mode {
                 CapMode::SubGhz => "Mon",
@@ -318,6 +330,28 @@ impl Page for RfNfcSeekPage {
         }
 
         c.group("Sub-GHz Radio");
+        c.add(Command::action(
+            CMD_DEEP_CAPTURE,
+            if self.tel.deep_active {
+                "Stop Deep Capture (.sub)"
+            } else {
+                "Focus & Deep Capture (.sub)"
+            },
+        ).keys("f"));
+        c.add(Command::choice(
+            CMD_DEEP_DURATION,
+            "Capture Duration",
+            match self.deep_duration_s {
+                30 => "30 sec",
+                300 => "5 min",
+                _ => "2 min",
+            },
+        ).keys("y"));
+        c.add(Command::choice(
+            CMD_DEEP_BW,
+            "Capture RX BW",
+            if self.deep_narrow_bw { "116 kHz Narrow" } else { "203 kHz Wide" },
+        ).keys("g"));
         c.add(Command::choice(CMD_BAND, "ISM Band", SUB_BANDS[self.band_idx].name).keys("b"));
         c.add(Command::choice(CMD_SUB_MOD, "Modulation", self.sub_mod.label()));
 
@@ -374,6 +408,16 @@ impl Page for RfNfcSeekPage {
                 self.scanning = false;
                 self.send(CapCmd::SetMode(CapMode::SubGhz));
                 self.send(CapCmd::TuneSub(hz));
+            }
+            Some(Pending::DeepCaptureSub(hz)) => {
+                self.mode = CapMode::SubGhz;
+                self.freq_hz = hz;
+                self.scanning = false;
+                self.send(CapCmd::StartDeepCapture {
+                    freq_hz: hz,
+                    duration_secs: self.deep_duration_s,
+                    narrow_bw: self.deep_narrow_bw,
+                });
             }
             Some(Pending::ZoneChanged) => {
                 self.save_settings(cx);
@@ -536,6 +580,39 @@ impl Page for RfNfcSeekPage {
                 self.send(CapCmd::NfcCancelOp);
                 cx.toast("Stopped NFC operation");
             }
+            CMD_DEEP_CAPTURE => {
+                if self.tel.deep_active {
+                    self.send(CapCmd::StopDeepCapture);
+                    cx.toast("Deep Capture saved (.sub)");
+                } else {
+                    self.mode = CapMode::SubGhz;
+                    self.scanning = false;
+                    let target = self
+                        .tel
+                        .last_burst
+                        .as_ref()
+                        .map(|b| b.freq_hz)
+                        .unwrap_or(self.freq_hz);
+                    self.freq_hz = target;
+                    self.send(CapCmd::StartDeepCapture {
+                        freq_hz: target,
+                        duration_secs: self.deep_duration_s,
+                        narrow_bw: self.deep_narrow_bw,
+                    });
+                    cx.toast(&format!("REC {} MHz (50us .sub)", fmt_mhz(target)));
+                }
+            }
+            CMD_DEEP_DURATION => {
+                self.deep_duration_s = match self.deep_duration_s {
+                    30 => 120,
+                    120 => 300,
+                    _ => 30,
+                };
+            }
+            CMD_DEEP_BW => {
+                self.deep_narrow_bw = !self.deep_narrow_bw;
+                self.send(CapCmd::SetDeepNarrowBw(self.deep_narrow_bw));
+            }
             CMD_BAND => {
                 let len = SUB_BANDS.len();
                 self.band_idx = match step {
@@ -614,8 +691,12 @@ impl Page for RfNfcSeekPage {
                     self.send(CapCmd::SetThreshold(self.threshold_db));
                 }
                 Key::Enter => {
-                    self.scanning = !self.scanning;
-                    self.send(CapCmd::SetScanning(self.scanning));
+                    if self.tel.deep_active {
+                        self.send(CapCmd::StopDeepCapture);
+                    } else {
+                        self.scanning = !self.scanning;
+                        self.send(CapCmd::SetScanning(self.scanning));
+                    }
                 }
                 _ => {}
             }
@@ -640,20 +721,36 @@ impl Page for RfNfcSeekPage {
                 let fstr = format!("{} MHz", fmt_mhz(self.tel.freq_hz));
                 let fcol = if self.tel.status == CapStatus::Burst {
                     t.c.tone(Tone::Ok)
+                } else if self.tel.deep_active {
+                    t.c.tone(Tone::Critical)
                 } else {
                     t.c.fg
                 };
                 t.f.big.draw(ui.canvas(), x, r1.y + 24, &fstr, fcol);
 
-                let badge = self.tel.sub_mod.label();
+                let badge_s = if self.tel.deep_active {
+                    format!("REC {}s", self.tel.deep_max_s.saturating_sub(self.tel.deep_elapsed_s))
+                } else {
+                    self.tel.sub_mod.label().to_string()
+                };
+                let badge = badge_s.as_str();
                 let bw = t.f.small.measure(badge);
                 let br = Rect::new(x + w - bw - 10, r1.y + 6, bw + 10, 17);
                 ui.canvas().round_rect(br, 4, t.c.surface);
-                t.f.small.draw(ui.canvas(), br.x + 5, br.y + 12, badge, t.c.accent);
+                let bcol = if self.tel.deep_active {
+                    t.c.tone(Tone::Critical)
+                } else {
+                    t.c.accent
+                };
+                t.f.small.draw(ui.canvas(), br.x + 5, br.y + 12, badge, bcol);
 
                 // 2. Last burst protocol + count (15 px)
                 let r2 = ui.take(15);
-                let cnt = format!("{} logged", self.tel.learned_count);
+                let cnt = if self.tel.deep_active {
+                    format!("{}b/{}p", self.tel.deep_bursts, self.tel.deep_pulses)
+                } else {
+                    format!("{} logged", self.tel.learned_count)
+                };
                 let cw = t.f.small.measure(&cnt);
                 t.f.small.draw(ui.canvas(), x + w - cw, r2.y + 11, &cnt, t.c.muted);
                 let left_w = (w - cw - 8).max(40);
@@ -881,16 +978,24 @@ impl Page for SubLogPage {
     }
 
     fn bars(&self) -> Bars {
-        Bars::top().chip(
-            7,
-            Chip::new("ban", "Skip")
-                .runs(LOG_SKIP)
-                .disabled(self.items.is_empty()),
-        )
+        Bars::top()
+            .chip(
+                6,
+                Chip::new("radar", "Rec")
+                    .runs(LOG_DEEP_REC)
+                    .disabled(self.items.is_empty()),
+            )
+            .chip(
+                7,
+                Chip::new("ban", "Skip")
+                    .runs(LOG_SKIP)
+                    .disabled(self.items.is_empty()),
+            )
     }
 
     fn commands(&self, c: &mut Commands) {
         c.group("Sub-GHz Log");
+        c.add(Command::action(LOG_DEEP_REC, "Deep Capture (.sub) this freq").keys("f").enabled(!self.items.is_empty()));
         c.add(Command::action(LOG_SKIP, "Toggle skip").keys("7").enabled(!self.items.is_empty()));
         c.add(Command::action(LOG_CLEAR, "Clear band log").confirm().enabled(!self.items.is_empty()));
     }
@@ -898,6 +1003,14 @@ impl Page for SubLogPage {
     fn command(&mut self, id: u32, _: Step, cx: &mut Cx) {
         let bid = SUB_BANDS[self.band_idx].id;
         match id {
+            LOG_DEEP_REC => {
+                if let Some(it) = self.items.get(self.list.selected()).cloned() {
+                    if let Ok(mut p) = self.pending.lock() {
+                        *p = Some(Pending::DeepCaptureSub(it.freq_hz));
+                    }
+                    cx.back();
+                }
+            }
             LOG_SKIP => {
                 if let Some(it) = self.items.get(self.list.selected()).cloned() {
                     if let Ok(mut st) = self.store.lock() {
